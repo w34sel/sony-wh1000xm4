@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """
-sonyctl - a debug-friendly command-line controller for Sony WH-1000XM4
-headphones on Linux / SteamOS, speaking Sony's Bluetooth RFCOMM protocol.
+sonyctl - a debug-friendly command-line controller for Sony WH-1000XM4 /
+WH-1000XM5 / WH-1000XM6 headphones on Linux / SteamOS, speaking Sony's
+Bluetooth RFCOMM protocol.
 
 * Python standard library only (runs on a stock Steam Deck).
 * Every byte sent and received is logged, so problems can be diagnosed.
+* XM4-era headphones (WH-1000XM2/XM3/XM4) use the legacy "MDR" control
+  service (UUID 96cc203e-...). XM5/XM6-era devices (WH-1000XM5/XM6,
+  ULT WEAR, WH-CH720N, ...) use the newer "Serial HPC" service
+  (UUID 956c7b26-...) with different battery and ambient-sound commands.
+  The generation is detected from the advertised service, the device
+  name, or by probing, and per-generation payloads are handled here.
 * Protocol details come from community reverse-engineering (Gadgetbridge,
-  SonyHeadphonesClient). They are best-effort: if a command misbehaves,
-  the log shows exactly what went over the wire.
+  SonyHeadphonesClient, sony-ult-ctl, sony-headphones-bluetooth-documentation).
+  They are best-effort: if a command misbehaves, the log shows exactly
+  what went over the wire.
 
 Run `python3 sonyctl.py doctor` first.
 """
@@ -29,11 +37,98 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
-# Vendor service the Headphones Connect app talks to.
-SONY_UUID = "96cc203e-5068-46ad-b32d-e316f5e069ba"
-NAME_HINTS = ("WH-1000XM4", "WH-1000XM", "LE_WH-1000XM")
+# Vendor services the Headphones Connect app talks to.
+# V1 "MDR control": WH-1000XM2/XM3/XM4 generation.
+# V2 "Serial HPC":  newer generation, incl. WH-1000XM5 / WH-1000XM6,
+#                   ULT WEAR, WH-CH720N (same framing, other commands).
+SONY_V1_UUID = "96cc203e-5068-46ad-b32d-e316f5e069ba"
+SONY_V2_UUID = "956c7b26-d49a-4ba8-b03f-b17d393cb6e2"
+SONY_UUID = SONY_V1_UUID  # legacy alias
+SONY_UUIDS = (SONY_V1_UUID, SONY_V2_UUID)
+
+GEN_V1, GEN_V2 = "v1", "v2"
+
+# Auto-detection name hints (matched case-insensitively against device names).
+NAME_HINTS = ("WH-1000XM", "LE_WH-1000XM", "ULT WEAR", "WH-ULT900N", "WH-CH720N")
+
+
+@dataclass(frozen=True)
+class Generation:
+    key: str
+    service_uuid: str
+    battery_cmd: int          # GET command byte
+    battery_reply: int        # REPLY command byte
+    battery_notify: int | None  # unsolicited battery notification (V1 only)
+    asm_subtypes: tuple       # AmbientSoundControl inquired types, tried in order
+    has_wind_mode: bool       # 'wind' is an ANC *mode* on V1 only
+
+GENERATIONS = {
+    # XM4-era bytes are from Gadgetbridge/SonyHeadphonesClient (v1 branch);
+    # XM5-era bytes verified on ULT WEAR by sony-ult-ctl and on WH-1000XM5
+    # by Noctalia's plugin (subtype 0x17); XM6 is reported to answer the
+    # 0x19 subtype (or 0x17 as fallback) - both are probed for V2 devices.
+    GEN_V1: Generation(GEN_V1, SONY_V1_UUID, 0x10, 0x11, 0x13, (0x02,), True),
+    GEN_V2: Generation(GEN_V2, SONY_V2_UUID, 0x22, 0x23, None, (0x17, 0x19), False),
+}
+
+# Known over-ear models and their protocol generation + official specs.
+# 'asm_subtype' is the first AmbientSoundControl subtype to try; None = probe.
+MODELS = {
+    "wh-1000xm6": {
+        "names": ("WH-1000XM6", "LE_WH-1000XM6"),
+        "generation": GEN_V2, "asm_subtype": 0x19,
+        "bluetooth": "5.3", "codecs": "SBC, AAC, LDAC, LC3 (LE Audio / Auracast)",
+        "profiles": "A2DP AVRCP HFP HSP + LE Audio (CSIP/VCP/PBP/TMAP/GMAP/MCP)",
+        "battery": "30 h NC on / 40 h NC off (Sony claim)",
+    },
+    "wh-1000xm5": {
+        "names": ("WH-1000XM5", "LE_WH-1000XM5"),
+        "generation": GEN_V2, "asm_subtype": 0x17,
+        "bluetooth": "5.2", "codecs": "SBC, AAC, LDAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "30 h NC on / 40 h NC off (Sony claim)",
+    },
+    "wh-1000xm4": {
+        "names": ("WH-1000XM4", "LE_WH-1000XM4"),
+        "generation": GEN_V1, "asm_subtype": 0x02,
+        "bluetooth": "5.0", "codecs": "SBC, AAC, LDAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "30 h NC on / 38 h NC off (Sony claim)",
+    },
+    "wh-ult900n": {
+        "names": ("ULT WEAR", "WH-ULT900N"),
+        "generation": GEN_V2, "asm_subtype": 0x17,
+        "bluetooth": "5.2", "codecs": "SBC, AAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "30 h NC on (Sony claim)",
+    },
+    "wh-ch720n": {
+        "names": ("WH-CH720N",),
+        "generation": GEN_V2, "asm_subtype": 0x17,
+        "bluetooth": "5.2", "codecs": "SBC, AAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "30 h NC on / 50 h NC off (Sony claim)",
+    },
+}
+
+
+def detect_model(name: str) -> str | None:
+    """Return the MODELS key whose advertised name matches, or None."""
+    if not name:
+        return None
+    upper = name.upper()
+    for key, spec in MODELS.items():
+        if any(n.upper() in upper for n in spec["names"]):
+            return key
+    return None
+
+
+def generation_for_model(model_key: str | None) -> Generation | None:
+    if not model_key:
+        return None
+    return GENERATIONS[MODELS[model_key]["generation"]]
 
 # Framing: 3e <escaped body> 3c, where body = type, seq, len(4, BE), payload, checksum
 START, END, ESC = 0x3E, 0x3C, 0x3D
@@ -45,6 +140,7 @@ CMD_NAMES = {
     0x00: "INIT_REQUEST", 0x01: "INIT_REPLY",
     0x04: "FW_REQUEST", 0x05: "FW_REPLY",
     0x10: "BATTERY_REQUEST", 0x11: "BATTERY_REPLY", 0x13: "BATTERY_NOTIFY",
+    0x22: "BATTERY2_REQUEST", 0x23: "BATTERY2_REPLY",  # V2 (XM5/XM6 era)
     0x66: "ASM_GET", 0x67: "ASM_REPLY", 0x68: "ASM_SET", 0x69: "ASM_NOTIFY",
 }
 
@@ -191,11 +287,66 @@ class FrameReader:
 # --------------------------------------------------------------------------- payloads
 
 ASM_MODES = {"nc": 0x02, "wind": 0x01, "ambient": 0x00, "off": 0x00}
+ASM_V2_SUBTYPES = (0x17, 0x19)  # 0x17 verified on WH-1000XM5/ULT WEAR, 0x19 reported on WH-1000XM6
 
 
-def build_asm(mode: str, level: int, voice: bool) -> bytes:
+def battery_request(generation: str = GEN_V1) -> bytes:
+    return bytes([GENERATIONS[generation].battery_cmd, 0x00])
+
+
+def build_asm(mode: str, level: int, voice: bool,
+              generation: str = GEN_V1, subtype: int | None = None) -> bytes:
+    """AmbientSoundControl SET payload for the given protocol generation."""
+    gen = GENERATIONS[generation]
+    sub = gen.asm_subtypes[0] if subtype is None else subtype
+    if generation == GEN_V2:
+        if mode == "wind":
+            raise ValueError("wind noise reduction is not an ANC mode on this generation "
+                             "(on the XM5/XM6 it is a separate setting; try `raw` to explore)")
+        # layout kept consistent with parse_asm:
+        # [0x68, subtype, 0x01, enabled, ambient, voice_focus, level]
+        enabled = 0 if mode == "off" else 1
+        ambient = 1 if mode == "ambient" else 0
+        return bytes([0x68, sub, 0x01, enabled, ambient, 1 if voice else 0, level])
     effect = 0x00 if mode == "off" else 0x11
-    return bytes([0x68, 0x02, effect, 0x02, ASM_MODES[mode], 0x01, 0x01 if voice else 0x00, level])
+    return bytes([0x68, sub, effect, 0x02, ASM_MODES[mode], 0x01, 0x01 if voice else 0x00, level])
+
+
+def parse_battery(p: bytes) -> dict | None:
+    """Decode a battery reply/notification of either generation."""
+    if len(p) >= 4 and p[0] in (0x11, 0x13):
+        kind = {0x00: "headphones", 0x01: "left/right", 0x02: "case"}.get(p[1], f"type 0x{p[1]:02x}")
+        if p[1] == 0x01 and len(p) >= 6:
+            return {"generation": GEN_V1, "lr": True, "left": p[2], "right": p[4],
+                    "charging": p[5] == 0x01, "kind": kind}
+        return {"generation": GEN_V1, "lr": False, "level": p[2],
+                "charging": p[3] == 0x01, "kind": kind}
+    if len(p) >= 4 and p[0] == 0x23:
+        # V2: [0x23, 0x00, level_percent, charging_bool]
+        return {"generation": GEN_V2, "lr": False, "level": p[2],
+                "charging": p[3] == 0x01, "kind": "headphones"}
+    return None
+
+
+def parse_asm(p: bytes) -> dict | None:
+    """Decode an ASM reply/SET/notification of either generation."""
+    if not p or p[0] not in (0x67, 0x68, 0x69):
+        return None
+    if p[1] in ASM_V2_SUBTYPES and len(p) >= 7:
+        # V2: [cmd, sub, 0x01, enabled, ambient, voice_focus, level]
+        enabled, ambient, voice, level = p[3], p[4], p[5], p[6]
+        mode = "off" if not enabled else ("ambient" if ambient else "nc")
+        return {"generation": GEN_V2, "subtype": p[1], "mode": mode,
+                "level": level, "voice": bool(voice)}
+    if len(p) >= 8:
+        # V1: [cmd, 0x02, effect, 0x02, mode, 0x01, voice, level]
+        if p[2] == 0x00:
+            mode = "off"
+        else:
+            mode = {0x02: "nc", 0x01: "wind", 0x00: "ambient"}.get(p[4], f"mode 0x{p[4]:02x}")
+        return {"generation": GEN_V1, "subtype": p[1], "mode": mode,
+                "level": p[7], "voice": bool(p[6])}
+    return None
 
 
 def describe_frame(f: "Frame") -> str:
@@ -210,20 +361,21 @@ def describe_payload(payload: bytes) -> str:
     cmd = payload[0]
     name = CMD_NAMES.get(cmd, f"UNKNOWN_0x{cmd:02x}")
     try:
-        if cmd in (0x11, 0x13) and len(payload) >= 4:
-            kind = {0x00: "headphones", 0x01: "left/right", 0x02: "case"}.get(payload[1], f"type 0x{payload[1]:02x}")
-            if payload[1] == 0x01 and len(payload) >= 6:
-                return f"{name}: L {payload[2]}%, R {payload[4]}%"
-            charging = "charging" if payload[3] == 0x01 else "not charging"
-            return f"{name}: {kind} battery {payload[2]}% ({charging})"
-        if cmd in (0x67, 0x68, 0x69) and len(payload) >= 8:
-            if payload[2] == 0x00:
-                mode = "off"
-            else:
-                mode = {0x02: "noise canceling", 0x01: "wind noise reduction", 0x00: "ambient sound"}.get(
-                    payload[4], f"mode 0x{payload[4]:02x}")
-            voice = "on" if payload[6] else "off"
-            return f"{name}: {mode}, ambient level {payload[7]}, focus on voice {voice}"
+        if cmd in (0x11, 0x13, 0x23):
+            batt = parse_battery(payload)
+            if batt:
+                if batt["lr"]:
+                    return f"{name}: L {batt['left']}%, R {batt['right']}%"
+                charging = "charging" if batt["charging"] else "not charging"
+                return f"{name}: {batt['kind']} battery {batt['level']}% ({charging})"
+        if cmd in (0x67, 0x68, 0x69):
+            state = parse_asm(payload)
+            if state:
+                mode = {"nc": "noise canceling", "wind": "wind noise reduction",
+                        "ambient": "ambient sound", "off": "off"}.get(state["mode"], state["mode"])
+                voice = "on" if state["voice"] else "off"
+                return (f"{name}: {mode}, ambient level {state['level']}, focus on voice {voice}"
+                        f" [protocol {state['generation']}, type 0x{state['subtype']:02x}]")
         if cmd == 0x05 and len(payload) >= 3:
             n = payload[2]
             text = payload[3:3 + n].decode("ascii", errors="replace")
@@ -257,13 +409,25 @@ def explain_oserror(e: OSError) -> str:
 # --------------------------------------------------------------------------- link
 
 class SonyLink:
-    def __init__(self, mac: str, channel: int, timeout: float = 5.0, retries: int = 3):
+    def __init__(self, mac: str, channel: int, timeout: float = 5.0, retries: int = 3,
+                 generation: str | None = None):
         self.mac, self.channel, self.timeout, self.retries = mac, channel, timeout, max(1, retries)
         self.sock: socket.socket | None = None
         self.seq = 0
         self.reader = FrameReader()
         self.inbox: list[Frame] = []
         self.stats = {"tx": 0, "rx": 0, "bad_frames": 0, "acks_sent": 0}
+        self.generation = generation or GEN_V1
+        self.generation_locked = bool(generation)   # user said --protocol: never auto-switch
+        self.asm_subtype: int | None = GENERATIONS[self.generation].asm_subtypes[0]
+        self.model: str | None = None               # MODELS key if known
+
+    def set_generation(self, generation: str, reason: str = "") -> None:
+        if generation != self.generation:
+            log.info("protocol generation %s -> %s%s", self.generation, generation,
+                     f" ({reason})" if reason else "")
+            self.generation = generation
+            self.asm_subtype = GENERATIONS[generation].asm_subtypes[0]
 
     def __enter__(self):
         self.connect()
@@ -417,6 +581,64 @@ class SonyLink:
         except LinkTimeout as e:
             log.warning("init handshake got no reply (%s); continuing anyway", e)
 
+    # ---- generation-aware high-level commands -------------------------------------------
+
+    def _probe_window(self):
+        """Shorter timeout/retries while probing alternatives, so a failed guess is quick."""
+        saved = (self.timeout, self.retries)
+        self.timeout, self.retries = min(self.timeout, 3.0), 2
+        return saved
+
+    def battery(self) -> Frame:
+        """Battery request for our generation; on timeout try the other generation once
+        and remember which one answered."""
+        order = [self.generation] + [g for g in (GEN_V1, GEN_V2) if g != self.generation]
+        saved = self._probe_window()
+        try:
+            last_err = None
+            for gen in order:
+                try:
+                    f = self.request(battery_request(gen), expect=GENERATIONS[gen].battery_reply)
+                except LinkTimeout as e:
+                    last_err = e
+                    continue
+                if gen != self.generation and not self.generation_locked:
+                    self.set_generation(gen, reason=f"battery command 0x{GENERATIONS[gen].battery_cmd:02x} answered")
+                return f
+        finally:
+            self.timeout, self.retries = saved
+        raise last_err or LinkTimeout("battery request produced no result")
+
+    def asm_status(self) -> Frame:
+        """Read the NC/ambient state, probing the subtypes known for this generation."""
+        order = [self.generation] + [g for g in (GEN_V1, GEN_V2) if g != self.generation]
+        saved = self._probe_window()
+        try:
+            last_err = None
+            for gen in order:
+                subtypes = list(GENERATIONS[gen].asm_subtypes)
+                if self.asm_subtype in subtypes and self.generation == gen:
+                    subtypes.insert(0, subtypes.pop(subtypes.index(self.asm_subtype)))
+                for sub in subtypes:
+                    try:
+                        f = self.request(bytes([0x66, sub]), expect=0x67)
+                    except LinkTimeout as e:
+                        last_err = e
+                        continue
+                    if gen != self.generation and not self.generation_locked:
+                        self.set_generation(gen, reason=f"ASM GET 0x66 0x{sub:02x} answered")
+                    self.asm_subtype = sub
+                    log.info("ambient-sound control answers on inquired type 0x%02x", sub)
+                    return f
+        finally:
+            self.timeout, self.retries = saved
+        raise LinkTimeout(f"no ASM reply on any known type "
+                          f"({'/'.join(hex(s) for s in GENERATIONS[self.generation].asm_subtypes)} for {self.generation}); "
+                          f"{last_err}")
+
+    def set_asm(self, mode: str, level: int, voice: bool) -> None:
+        self.send(build_asm(mode, level, voice, self.generation, self.asm_subtype))
+
 
 # --------------------------------------------------------------------------- system tools
 
@@ -462,7 +684,9 @@ def device_info(mac: str) -> dict:
         elif ":" in line:
             k, v = line.split(":", 1)
             info[k.strip()] = v.strip()
-    info["sony_service"] = any(SONY_UUID in u for u in info["uuids"])
+    info["sony_generations"] = [gen for gen, uuid in ((GEN_V1, SONY_V1_UUID), (GEN_V2, SONY_V2_UUID))
+                                if any(uuid in u for u in info["uuids"])]
+    info["sony_service"] = bool(info["sony_generations"])
     return info
 
 
@@ -475,58 +699,83 @@ def auto_mac() -> str | None:
             return mac
     for mac, name in devs:
         if device_info(mac)["sony_service"]:
-            log.info("auto-selected %s (%s), advertises the Sony service", mac, name)
+            log.info("auto-selected %s (%s), advertises a Sony service", mac, name)
             return mac
     return None
 
 
 def load_cache() -> dict:
+    """mac -> {"channel": int, "generation": str|None, "asm_subtype": int|None}.
+    Older entries that stored just an int are upgraded on read."""
     try:
         with open(CACHE_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            raw = json.load(f)
     except (OSError, ValueError):
         return {}
+    out = {}
+    for mac, entry in raw.items():
+        if isinstance(entry, int):
+            out[mac] = {"channel": entry, "generation": None, "asm_subtype": None}
+        else:
+            out[mac] = {"channel": entry.get("channel"), "generation": entry.get("generation"),
+                        "asm_subtype": entry.get("asm_subtype")}
+    return out
 
 
-def save_cache(mac: str, channel: int) -> None:
+def save_cache(mac: str, channel: int, generation: str | None = None,
+               asm_subtype: int | None = None) -> None:
     data = load_cache()
-    data[mac] = channel
+    entry = data.get(mac) or {"channel": None, "generation": None, "asm_subtype": None}
+    entry.update({"channel": channel,
+                  "generation": generation if generation is not None else entry.get("generation"),
+                  "asm_subtype": asm_subtype if asm_subtype is not None else entry.get("asm_subtype")})
+    data[mac] = entry
     try:
         os.makedirs(state_dir(), exist_ok=True)
         with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        log.debug("cached channel %d for %s", channel, mac)
+        log.debug("cached %s for %s", entry, mac)
     except OSError as e:
         log.debug("could not write channel cache: %s", e)
 
 
-def channel_from_sdptool(mac: str) -> int | None:
-    if not shutil.which("sdptool"):
-        log.debug("sdptool not installed; skipping SDP lookup")
-        return None
-    rc, out = run(["sdptool", "records", mac], timeout=20)
-    for block in re.split(r"\n\s*\n", out):
-        if SONY_UUID in block.lower():
-            m = re.search(r"Channel:\s*(\d+)", block)
-            if m:
-                log.info("SDP: Sony service on channel %s", m.group(1))
-                return int(m.group(1))
-    log.debug("SDP lookup did not find the Sony service (rc=%d)", rc)
+def _gen_from_uuid(text: str) -> str | None:
+    text = text.lower()
+    if SONY_V2_UUID in text:
+        return GEN_V2
+    if SONY_V1_UUID in text:
+        return GEN_V1
     return None
 
 
-def channel_from_bluez_cache(mac: str) -> int | None:
+def channel_from_sdptool(mac: str) -> tuple[int | None, str | None]:
+    if not shutil.which("sdptool"):
+        log.debug("sdptool not installed; skipping SDP lookup")
+        return None, None
+    rc, out = run(["sdptool", "records", mac], timeout=20)
+    for block in re.split(r"\n\s*\n", out):
+        gen = _gen_from_uuid(block)
+        if gen:
+            m = re.search(r"Channel:\s*(\d+)", block)
+            if m:
+                log.info("SDP: Sony %s service on channel %s", gen, m.group(1))
+                return int(m.group(1)), gen
+    log.debug("SDP lookup did not find a Sony service (rc=%d)", rc)
+    return None, None
+
+
+def channel_from_bluez_cache(mac: str) -> tuple[int | None, str | None]:
     """Read the channel from BlueZ's on-disk copy of the device's SDP records.
 
     BlueZ stores them in /var/lib/bluetooth/<adapter>/cache/<device> as hex.
     That folder is often readable only by root, so this can fail quietly.
     """
     import glob
-    sony_hex = SONY_UUID.replace("-", "")
+    gen_hexes = {GEN_V1: SONY_V1_UUID.replace("-", ""), GEN_V2: SONY_V2_UUID.replace("-", "")}
     paths = glob.glob(f"/var/lib/bluetooth/*/cache/{mac.upper()}")
     if not paths:
         log.debug("BlueZ cache: no file for %s (or folder not readable)", mac)
-        return None
+        return None, None
     for path in paths:
         try:
             with open(path, encoding="ascii", errors="replace") as f:
@@ -538,21 +787,22 @@ def channel_from_bluez_cache(mac: str) -> int | None:
             if "=" not in line:
                 continue
             record = line.split("=", 1)[1].strip().lower()
-            if sony_hex not in record:
+            gen = next((g for g, h in gen_hexes.items() if h in record), None)
+            if not gen:
                 continue
             # SDP encoding of "RFCOMM (UUID16 0x0003), channel uint8": 19 00 03 08 <ch>
             m = re.search(r"19000308([0-9a-f]{2})", record)
             if m:
                 ch = int(m.group(1), 16)
-                log.info("BlueZ cache: Sony service on channel %d (%s)", ch, path)
-                return ch
+                log.info("BlueZ cache: Sony %s service on channel %d (%s)", gen, ch, path)
+                return ch, gen
     log.debug("BlueZ cache: Sony service record not found in %s", paths)
-    return None
+    return None, None
 
 
 KNOWN_UUIDS = {
-    SONY_UUID: "Sony MDR control (the one we want)",
-    "956c7b26-d49a-4ba8-b03f-b17d393cb6e2": "Sony MDR v2 control",
+    SONY_V1_UUID: "Sony MDR control V1 (XM4 and older)",
+    SONY_V2_UUID: "Sony Serial HPC / MDR control V2 (XM5/XM6 era)",
     "df21fe2c-2515-4fdb-8886-f12c4d67927c": "Google Fast Pair message stream",
     "1101": "Serial Port", "111e": "Hands-Free", "111f": "Hands-Free Gateway",
     "1108": "Headset", "110b": "Audio Sink", "110e": "AV Remote Control",
@@ -611,9 +861,27 @@ def cmd_services(args) -> int:
     return EXIT_OK
 
 
-def lookup_channel(mac: str) -> int | None:
-    """Fast lookups first (BlueZ cache, sdptool); no probing."""
-    return channel_from_bluez_cache(mac) or channel_from_sdptool(mac)
+def lookup_channel(mac: str) -> tuple[int | None, str | None]:
+    """Fast lookups first (BlueZ cache, sdptool); no probing. Returns (channel, generation)."""
+    ch, gen = channel_from_bluez_cache(mac)
+    if ch is None:
+        ch, gen = channel_from_sdptool(mac)
+    return ch, gen
+
+
+def generation_from_services(mac: str, channel: int | None) -> str | None:
+    """Which Sony service generation is advertised, preferably on the control channel."""
+    recs, _ = bluez_services(mac)
+    fallback = None
+    for r in recs:
+        for u in r["uuids"]:
+            gen = _gen_from_uuid(u)
+            if not gen:
+                continue
+            if channel is not None and r["channel"] == channel:
+                return gen
+            fallback = fallback or gen
+    return fallback
 
 
 def probe_channels(mac: str, channels=range(1, 31)) -> int | None:
@@ -638,31 +906,57 @@ def probe_channels(mac: str, channels=range(1, 31)) -> int | None:
     return None
 
 
-def resolve_target(args) -> tuple[str, int]:
+def resolve_target(args) -> tuple[str, int, str | None]:
+    """Find MAC, RFCOMM channel and (if determinable) protocol generation."""
     mac = (args.mac or "").upper() or auto_mac()
     if not mac:
         raise LinkError("no headphones found; pair them first or pass --mac XX:XX:XX:XX:XX:XX")
     if not MAC_RE.fullmatch(mac):
         raise LinkError(f"not a valid MAC address: {mac}")
+    cached = load_cache().get(mac) or {}
+    ch = args.channel or cached.get("channel")
+    gen = getattr(args, "protocol", None)
+    if gen and gen != "auto":
+        pass  # explicit choice wins
+    else:
+        gen = cached.get("generation")
+        if not gen:
+            name = device_info(mac).get("Name", "")
+            model = detect_model(name)
+            if model:
+                gen = MODELS[model]["generation"]
+                log.info("device name %r looks like %s -> protocol %s", name, model, gen)
+        if not gen and ch:
+            gen = generation_from_services(mac, ch)
+        if not gen:
+            _, gen = lookup_channel(mac)
     if args.channel:
-        return mac, args.channel
-    cached = load_cache().get(mac)
-    if cached:
-        log.info("using cached channel %d for %s (delete %s to reset)", cached, mac, CACHE_FILE)
-        return mac, int(cached)
-    ch = lookup_channel(mac)
+        return mac, args.channel, gen
+    if not ch:
+        ch, sg = lookup_channel(mac)
+        gen = gen or sg
     if ch is None:
         log.warning("looking for the Sony channel by probing 1-30; this can take a minute")
         ch = probe_channels(mac)
     if ch is None:
         raise LinkError("could not find the Sony control channel; run `doctor`, then retry with --channel N")
-    save_cache(mac, ch)
-    return mac, ch
+    save_cache(mac, ch, gen)
+    return mac, ch, gen
 
 
 def open_link(args) -> SonyLink:
-    mac, ch = resolve_target(args)
-    link = SonyLink(mac, ch, args.timeout, args.retries)
+    mac, ch, gen = resolve_target(args)
+    link = SonyLink(mac, ch, args.timeout, args.retries, generation=gen)
+    model = detect_model(device_info(mac).get("Name", ""))
+    link.model = model
+    if model:
+        log.info("model: %s (Bluetooth %s, codecs: %s)", MODELS[model].get("names", model)[0],
+                 MODELS[model]["bluetooth"], MODELS[model]["codecs"])
+        if MODELS[model].get("asm_subtype") and gen == MODELS[model]["generation"]:
+            link.asm_subtype = MODELS[model]["asm_subtype"]
+    elif not gen:
+        log.info("unknown model: starting with protocol %s and falling back to %s on timeout",
+                 link.generation, GEN_V2 if link.generation == GEN_V1 else GEN_V1)
     link.connect()
     if not args.no_init:
         link.init()
@@ -720,7 +1014,7 @@ def cmd_doctor(args) -> int:
 
         mac = (args.mac or "").upper() or auto_mac()
         if not mac:
-            add("FAIL", "Headphones", "no paired WH-1000XM4 found; pair it first or pass --mac")
+            add("FAIL", "Headphones", "no paired Sony WH-1000XM* found; pair it first or pass --mac")
         else:
             info = device_info(mac)
             name = info.get("Name", "unknown")
@@ -728,12 +1022,23 @@ def cmd_doctor(args) -> int:
             add("PASS" if info.get("Connected") == "yes" else "WARN", "Connected",
                 info.get("Connected", "unknown") + ("" if info.get("Connected") == "yes"
                                                     else "; connecting may still work"))
-            add("PASS" if info["sony_service"] else "WARN", "Sony service advertised",
-                "yes" if info["sony_service"] else f"not in UUID list ({len(info['uuids'])} UUIDs seen)")
+            gens = info["sony_generations"]
+            add("PASS" if gens else "WARN", "Sony service advertised",
+                "+".join(gens) if gens else f"not in UUID list ({len(info['uuids'])} UUIDs seen)")
+            model = detect_model(name)
+            if model:
+                spec = MODELS[model]
+                add("INFO", "Model", f"{spec['names'][0]} | Bluetooth {spec['bluetooth']} | "
+                                     f"codecs: {spec['codecs']}")
 
-            ch = args.channel or load_cache().get(mac) or lookup_channel(mac)
+            ch, sg = args.channel or load_cache().get(mac, {}).get("channel"), None
+            if not ch:
+                ch, sg = lookup_channel(mac)
+            gen = (sg or (gens[0] if gens else None)
+                   or (MODELS[model]["generation"] if model else None))
             if ch:
-                add("PASS", "Control channel", f"RFCOMM channel {ch}")
+                add("PASS", "Control channel", f"RFCOMM channel {ch}"
+                          + (f" (protocol {gen})" if gen else ""))
             else:
                 add("WARN", "Control channel",
                     "not found yet (normal on SteamOS: no sdptool, BlueZ cache root-only). "
@@ -778,15 +1083,15 @@ def cmd_find_channel(args) -> int:
     if not mac:
         print("No headphones found; pass --mac")
         return EXIT_ENV
-    ch = lookup_channel(mac)
+    ch, gen = lookup_channel(mac)
     if ch is None:
         print("Probing RFCOMM channels 1-30, this can take up to a minute...", flush=True)
         ch = probe_channels(mac)
     if ch is None:
         print("Sony control channel not found")
         return EXIT_ERROR
-    save_cache(mac, ch)
-    print(f"{mac}: Sony control channel {ch}")
+    save_cache(mac, ch, gen)
+    print(f"{mac}: Sony control channel {ch}" + (f" (protocol {gen})" if gen else ""))
     return EXIT_OK
 
 
@@ -808,7 +1113,7 @@ def cmd_init(args, link) -> int:
 
 @with_link
 def cmd_battery(args, link) -> int:
-    f = link.request(bytes([0x10, 0x00]), expect=0x11)
+    f = link.battery()
     print(describe_payload(f.payload).split(": ", 1)[1])
     return EXIT_OK
 
@@ -822,21 +1127,35 @@ def cmd_firmware(args, link) -> int:
 
 @with_link
 def cmd_status(args, link) -> int:
-    f = link.request(bytes([0x66, 0x02]), expect=0x67)
+    f = link.asm_status()
     print(describe_payload(f.payload).split(": ", 1)[1])
+    log.info("protocol generation in use: %s", link.generation)
     return EXIT_OK
 
 
 @with_link
 def cmd_anc(args, link) -> int:
+    gen = GENERATIONS[link.generation]
+    if args.mode == "wind" and not gen.has_wind_mode:
+        raise LinkError(f"wind noise reduction is not an ANC mode on protocol {link.generation} "
+                        "(XM5/XM6-era); it is a separate setting. Use `raw` to experiment.")
     if args.mode == "wind":
-        log.warning("wind noise reduction may not exist on the WH-1000XM4; watch the reply")
-    link.send(build_asm(args.mode, max(0, min(20, args.level)), args.voice))
+        log.warning("wind noise reduction may not exist on this model; watch the reply")
+    link.set_asm(args.mode, max(0, min(20, args.level)), args.voice)
     for f in link.listen(1.5):
-        if f.payload[:1] == b"\x69":
+        state = parse_asm(f.payload) if f.payload else None
+        if state and f.payload[0] == 0x69:
             print(describe_payload(f.payload).split(": ", 1)[1])
             return EXIT_OK
     print(f"Sent {args.mode} (no confirmation notification received)")
+    return EXIT_OK
+
+
+def cmd_models(args) -> int:
+    print(f"{'model':<12} {'protocol':<9} {'BT':<5} codecs / profiles")
+    for key, spec in MODELS.items():
+        print(f"{key:<12} {spec['generation']:<9} {spec['bluetooth']:<5} {spec['codecs']}")
+        print(f"{'':<12} {'':<9} {'':<5} {spec['battery']}; profiles: {spec['profiles']}")
     return EXIT_OK
 
 
@@ -904,6 +1223,13 @@ def cmd_selftest(args) -> int:
         print(f"[{'PASS' if cond else 'FAIL'}] {name}")
         failures += 0 if cond else 1
 
+    def _raises(fn):
+        try:
+            fn()
+            return False
+        except ValueError:
+            return True
+
     check("escape/unescape round-trips all byte values",
           unescape(escape(bytes(range(256)))) == bytes(range(256)))
     check("escaped data contains no frame markers",
@@ -927,6 +1253,32 @@ def cmd_selftest(args) -> int:
           describe_payload(bytes([0x11, 0x00, 70, 0x01])) == "BATTERY_REPLY: headphones battery 70% (charging)")
     check("noise-cancel setting is described",
           describe_payload(build_asm("nc", 0, False)).startswith("ASM_SET: noise canceling"))
+    check("model detection: XM5 -> v2, XM4 -> v1, XM6 -> v2",
+          generation_for_model(detect_model("WH-1000XM5")).key == GEN_V2
+          and generation_for_model(detect_model("WH-1000XM4")).key == GEN_V1
+          and generation_for_model(detect_model("LE_WH-1000XM6")).key == GEN_V2)
+    v2_batt = parse_battery(bytes([0x23, 0x00, 60, 0x01]))
+    check("V2 battery reply is decoded",
+          v2_batt is not None and v2_batt["level"] == 60 and v2_batt["charging"]
+          and describe_payload(bytes([0x23, 0x00, 60, 0x01])) == "BATTERY2_REPLY: headphones battery 60% (charging)")
+    check("V2 battery request is 22 00", battery_request(GEN_V2) == b"\x22\x00")
+    v2_amb = build_asm("ambient", 15, True, GEN_V2, 0x17)
+    check("V2 ambient SET layout",
+          v2_amb == bytes([0x68, 0x17, 0x01, 0x01, 0x01, 0x01, 15]))
+    check("V2 SET round-trips through parse_asm",
+          parse_asm(v2_amb) == {"generation": GEN_V2, "subtype": 0x17, "mode": "ambient",
+                                "level": 15, "voice": True})
+    check("V2 NC SET round-trips level and voice",
+          parse_asm(build_asm("nc", 5, False, GEN_V2, 0x19))
+          == {"generation": GEN_V2, "subtype": 0x19, "mode": "nc", "level": 5, "voice": False})
+    check("V2 off SET decodes as off",
+          parse_asm(build_asm("off", 0, False, GEN_V2, 0x17))["mode"] == "off")
+    check("V1 payloads still decode as v1",
+          parse_asm(build_asm("nc", 20, True)) == {"generation": GEN_V1, "subtype": 0x02,
+                                                   "mode": "nc", "level": 20, "voice": True})
+    check("wind mode rejected on v2", _raises(lambda: build_asm("wind", 0, False, GEN_V2)))
+    check("XM6 prefers ASM type 0x19", MODELS["wh-1000xm6"]["asm_subtype"] == 0x19
+          and MODELS["wh-1000xm5"]["asm_subtype"] == 0x17)
     print(f"\n{'All tests passed' if not failures else f'{failures} test(s) failed'}")
     return EXIT_OK if not failures else EXIT_ERROR
 
@@ -956,10 +1308,13 @@ def setup_logging(verbosity: int, log_file: str | None) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="sonyctl", description="Control and debug Sony WH-1000XM4 headphones on Linux. (Standalone binary: run with no arguments or `gui` for the window.)")
+    p = argparse.ArgumentParser(prog="sonyctl", description="Control and debug Sony WH-1000XM4/XM5/XM6 headphones on Linux. (Standalone binary: run with no arguments or `gui` for the window.)")
     p.add_argument("--version", action="version", version=f"sonyctl {VERSION}")
     p.add_argument("--mac", help="headphone address (auto-detected from paired devices if omitted)")
     p.add_argument("--channel", type=int, help="RFCOMM channel (auto-detected and cached if omitted)")
+    p.add_argument("--protocol", choices=["auto", GEN_V1, GEN_V2], default="auto",
+                   help="protocol generation: v1 = XM2/XM3/XM4 service, v2 = XM5/XM6-era service "
+                        "(default auto: detect from name/service, fall back by probing)")
     p.add_argument("--timeout", type=float, default=5.0, help="seconds to wait for replies (default 5)")
     p.add_argument("--no-init", action="store_true", help="skip the init handshake after connecting")
     p.add_argument("--retries", type=int, default=3, help="send attempts per command (default 3)")
@@ -974,6 +1329,8 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--quick", action="store_true", help="skip the live connection test")
     d.set_defaults(func=cmd_doctor)
     sub.add_parser("devices", help="list paired devices and flag Sony ones").set_defaults(func=cmd_devices)
+    sub.add_parser("models", help="known models, protocol generations, Bluetooth versions and codecs"
+                   ).set_defaults(func=cmd_models)
     sub.add_parser("services", help="list the headphones' services and channels (may need sudo)"
                    ).set_defaults(func=cmd_services)
     sub.add_parser("find-channel", help="locate and cache the Sony control channel").set_defaults(func=cmd_find_channel)

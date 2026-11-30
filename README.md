@@ -1,6 +1,28 @@
-# sonyctl — Sony WH-1000XM4 control & debugging for Linux / SteamOS
+# sonyctl — Sony WH-1000XM4 / XM5 / XM6 control & debugging for Linux / SteamOS
 
 A single Python file, standard library only. Runs on a stock Steam Deck (Desktop Mode → Konsole) or any Linux PC with BlueZ.
+
+## Supported models
+
+| | WH-1000XM4 | WH-1000XM5 | WH-1000XM6 |
+|---|---|---|---|
+| Serial control protocol | **V1** (`f000bb12…`, UUID-probed) | **V2** (`f001bb12…`, XM5/XM6-era service) | **V2** (prefers inquiry type `0x19`) |
+| Bluetooth | 5.0 | 5.2 | 5.3 |
+| Audio codecs | SBC, AAC, LDAC | SBC, AAC, LDAC | SBC, AAC, LDAC, **LC3** |
+| LE Audio / Auracast | no | no | **yes** (profiles CSIP/VCP/PBP/TMAP/GMAP/MCP) |
+| Battery (Sony claim) | 30 h NC on / 38 h off | 30 h NC on / 40 h off | 30 h NC on / 40 h off (26 h on LDAC) |
+| Quick charge | 10 min → 5 h | 3 min → 3 h (USB-PD) | 3 min → 3 h (1 h std adapter; 3 h needs 9 V/2.3 A PD) |
+| Multipoint | yes (blocks LDAC) | yes (blocks LDAC) | yes (blocks LDAC) |
+
+What this means for the tool: everything (battery, noise-canceling modes, firmware,
+raw frames) works over both protocol generations; sonyctl detects the generation from
+the model name or advertised service UUID and falls back by probing if needed
+(`--protocol v1|v2` forces it). Battery and ambient-sound control use different command
+bytes on V2; the layouts come from community reverse-engineering and the XM6 replies
+have not been confirmed against real hardware yet — `listen` and `raw` are there for that.
+
+Wind noise reduction is a V1-only ANC mode (on the XM5/XM6-era generation it is a
+separate setting and `anc wind` is refused).
 
 ## Setup
 
@@ -61,9 +83,10 @@ Run `python3 sonyctl.py selftest` after changing protocol code.
 Keep `sonyctl_gui.py` in the same folder as `sonyctl.py`, then:
 
 ```bash
-python3 sonyctl_gui.py          # real headphones (press Connect)
-python3 sonyctl_gui.py --demo   # simulated headphones, to try the window first
-python3 sonyctl_gui.py --connect  # connect automatically on start
+python3 sonyctl_gui.py              # real headphones (press Connect)
+python3 sonyctl_gui.py --demo       # simulated WH-1000XM4, to try the window first
+python3 sonyctl_gui.py --demo wh-1000xm5   # simulate the V2 protocol instead
+python3 sonyctl_gui.py --connect    # connect automatically on start
 ```
 
 - **Battery** bar (green/amber/red) with charging state. It updates by itself when the headphones report a change.
@@ -98,6 +121,7 @@ The window needs Tk. If it says Tk is missing: on Debian/Ubuntu run `sudo apt in
 |---|---|
 | `doctor [--quick]` | Step-by-step diagnosis (`--quick` skips the live connection) |
 | `devices` | List paired devices, flag those with the Sony service |
+| `models` | Known models with protocol generation, Bluetooth version and codecs |
 | `find-channel` | Locate and cache the Sony RFCOMM control channel |
 | `battery` | Battery level and charging state |
 | `status` | Current noise canceling / ambient mode |
@@ -109,7 +133,7 @@ The window needs Tk. If it says Tk is missing: on Debian/Ubuntu run `sudo apt in
 | `logs [-n 100]` | Show the end of the debug log |
 | `selftest` | Offline tests of the protocol code |
 
-Global options: `--mac AA:BB:..`, `--channel N`, `--timeout S`, `--no-init`, `-v`, `-vv`, `--log-file PATH`, `--no-log-file`.
+Global options: `--mac AA:BB:..`, `--channel N`, `--protocol auto|v1|v2`, `--timeout S`, `--no-init`, `-v`, `-vv`, `--log-file PATH`, `--no-log-file`.
 
 ## Logging and debugging
 
@@ -131,7 +155,7 @@ Send me the log output. It shows exactly what was sent and what came back, which
 
 ## Status of the protocol
 
-Framing and the init/battery/mode commands follow community reverse-engineering of Sony's protocol (Gadgetbridge, SonyHeadphonesClient). The code is tested offline, but **it hasn't been run against real WH-1000XM4 headphones yet**. Expect to adjust command bytes after the first real test. `listen` and `raw` exist for exactly that. `anc wind` is experimental and may not be supported on the XM4.
+Framing and the init/battery/mode commands follow community reverse-engineering of Sony's protocol (Gadgetbridge, SonyHeadphonesClient, sony-ult-ctl). Framing is identical on both protocol generations; the command bytes differ (see the model table above). The code is tested offline (`selftest`), but **V2 (XM5/XM6) command layouts have not all been confirmed against real hardware yet** — battery `22 00`/`23 …` and the ambient-sound types `0x17`/`0x19` come from community work on the XM5-era service and are the most likely to need a fix on the XM6. `listen` and `raw` exist for exactly that; please open an issue with the `-vv` log if a command is ignored. `anc wind` is V1-only and may not be supported on the XM4.
 
 ## Getting a release binary
 

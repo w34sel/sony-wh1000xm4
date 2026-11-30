@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sonyctl_gui - a small desktop window for sonyctl (Sony WH-1000XM4 on Linux / SteamOS).
+sonyctl_gui - a small desktop window for sonyctl (Sony WH-1000XM4/XM5/XM6 on Linux / SteamOS).
 
 Keep this file next to sonyctl.py and run:
     python3 sonyctl_gui.py            # real headphones
@@ -96,8 +96,8 @@ def set_autostart(on: bool) -> str | None:
         if on:
             os.makedirs(os.path.dirname(AUTOSTART_FILE), exist_ok=True)
             with open(AUTOSTART_FILE, "w", encoding="utf-8") as f:
-                f.write("[Desktop Entry]\nType=Application\nName=Sony XM4 Control\n"
-                        "Comment=Battery and noise canceling for Sony WH-1000XM4\n"
+                f.write("[Desktop Entry]\nType=Application\nName=Sony XM Control\n"
+                        "Comment=Battery and noise canceling for Sony WH-1000XM4/XM5/XM6\n"
                         f"Exec={launch_command()}\nIcon=audio-headphones\nTerminal=false\n"
                         "X-GNOME-Autostart-enabled=true\nX-KDE-autostart-after=panel\n")
             log.info("autostart enabled: %s", AUTOSTART_FILE)
@@ -110,21 +110,7 @@ def set_autostart(on: bool) -> str | None:
 
 
 # --------------------------------------------------------------------------- payload parsing
-
-def parse_battery(p: bytes):
-    if len(p) >= 4 and p[0] in (0x11, 0x13) and p[1] == 0x00:
-        return p[2], p[3] == 0x01
-    return None
-
-
-def parse_asm(p: bytes):
-    if len(p) >= 8 and p[0] in (0x67, 0x68, 0x69):
-        if p[2] == 0x00:
-            mode = "off"
-        else:
-            mode = {0x02: "nc", 0x00: "ambient", 0x01: "wind"}.get(p[4], "nc")
-        return mode, p[7], bool(p[6])
-    return None
+# (decode functions live in sonyctl so CLI and GUI agree on both protocol generations)
 
 
 def parse_fw(p: bytes):
@@ -136,25 +122,39 @@ def parse_fw(p: bytes):
 # --------------------------------------------------------------------------- demo headphones
 
 class FakeLink:
-    """Behaves like SonyLink but simulates a WH-1000XM4."""
+    """Behaves like SonyLink but simulates one of the known models (V1 or V2 protocol)."""
 
-    def __init__(self):
+    def __init__(self, model: str = "wh-1000xm4"):
         self.mac, self.channel = "00:00:00:00:00:00", 9
+        spec = sc.MODELS.get(model, sc.MODELS["wh-1000xm4"])
+        self.model = model
+        self.generation = spec["generation"]
+        self.generation_locked = True
+        self.asm_subtype = spec["asm_subtype"]
         self.inbox: list[sc.Frame] = []
         self.batt, self.charging = 72, False
         self.mode, self.level, self.voice = "nc", 12, False
         self.next_drain = time.monotonic() + 15
+
+    @property
+    def model_name(self) -> str:
+        return sc.MODELS.get(self.model, sc.MODELS["wh-1000xm4"])["names"][0]
 
     def _frame(self, payload: bytes) -> sc.Frame:
         log.info("RX %s", sc.describe_payload(payload))
         return sc.Frame(sc.DT_MDR, 0, payload, True, b"")
 
     def _asm(self, cmd: int) -> bytes:
+        if self.generation == sc.GEN_V2:
+            enabled = 0 if self.mode == "off" else 1
+            ambient = 1 if self.mode == "ambient" else 0
+            return bytes([cmd, self.asm_subtype, 0x01, enabled, ambient,
+                          int(self.voice), self.level])
         return bytes([cmd, 0x02, 0x00 if self.mode == "off" else 0x11, 0x02,
                       sc.ASM_MODES[self.mode], 0x01, int(self.voice), self.level])
 
     def connect(self):
-        log.info("demo: connected to simulated WH-1000XM4")
+        log.info("demo: connected to simulated %s (protocol %s)", self.model_name, self.generation)
 
     def init(self):
         self.request(b"\x00\x00", 0x01)
@@ -162,12 +162,23 @@ class FakeLink:
     def close(self):
         log.info("demo: disconnected")
 
+    def battery(self) -> sc.Frame:
+        gen = sc.GENERATIONS[self.generation]
+        return self.request(sc.battery_request(self.generation), expect=gen.battery_reply)
+
+    def asm_status(self) -> sc.Frame:
+        return self.request(bytes([0x66, self.asm_subtype]), expect=0x67)
+
+    def set_asm(self, mode: str, level: int, voice: bool):
+        self.send(sc.build_asm(mode, level, voice, self.generation, self.asm_subtype))
+
     def request(self, payload: bytes, expect: int, dtype: int = sc.DT_MDR) -> sc.Frame:
         log.info("TX %s", sc.describe_payload(payload))
         time.sleep(0.15)
         replies = {
             0x01: bytes([0x01, 0x00]),
             0x11: bytes([0x11, 0x00, self.batt, int(self.charging)]),
+            0x23: bytes([0x23, 0x00, self.batt, int(self.charging)]),
             0x67: self._asm(0x67),
             0x05: bytes([0x05, 0x02, 5]) + b"2.0.1",
         }
@@ -177,14 +188,14 @@ class FakeLink:
 
     def send(self, payload: bytes, dtype: int = sc.DT_MDR, wait_ack: bool = True):
         log.info("TX %s", sc.describe_payload(payload))
-        state = parse_asm(payload)
+        state = sc.parse_asm(payload)
         if state:
-            self.mode, self.level, self.voice = state
+            self.mode, self.level, self.voice = state["mode"], state["level"], state["voice"]
             self.inbox.append(self._frame(self._asm(0x69)))
 
     def _read_some(self, deadline):
         time.sleep(max(0.0, min(0.2, deadline - time.monotonic())))
-        if time.monotonic() > self.next_drain:
+        if time.monotonic() > self.next_drain and self.generation == sc.GEN_V1:
             self.next_drain = time.monotonic() + 15
             self.batt = max(5, self.batt - 1)
             return [self._frame(bytes([0x13, 0x00, self.batt, int(self.charging)]))]
@@ -210,7 +221,7 @@ class Worker(threading.Thread):
         self.next_retry = 0.0
         self.last_target = ("", "")
         self.waiting_logged = False
-        # battery polling (the XM4 doesn't always report changes by itself)
+        # battery polling (the headphones don't always report changes by itself)
         self.poll_every = 300.0
         self.next_poll = 0.0
 
@@ -244,7 +255,7 @@ class Worker(threading.Thread):
                     if self.link and time.monotonic() >= self.next_poll:
                         self.next_poll = time.monotonic() + self.poll_every
                         log.debug("periodic battery check")
-                        self.handle(self.link.request(bytes([0x10, 0x00]), expect=0x11))
+                        self.handle(self.link.battery())
                 elif self.want_connected and self.auto_reconnect and time.monotonic() >= self.next_retry:
                     self.try_reconnect()
                 self.drain()
@@ -270,12 +281,12 @@ class Worker(threading.Thread):
     def handle(self, f: sc.Frame):
         if f.dtype == sc.DT_ACK:
             return
-        b = parse_battery(f.payload)
-        if b:
-            self.post("battery", level=b[0], charging=b[1])
-        a = parse_asm(f.payload)
+        b = sc.parse_battery(f.payload)
+        if b and not b["lr"]:
+            self.post("battery", level=b["level"], charging=b["charging"])
+        a = sc.parse_asm(f.payload)
         if a:
-            self.post("asm", mode=a[0], level=a[1], voice=a[2])
+            self.post("asm", mode=a["mode"], level=a["level"], voice=a["voice"])
         fw = parse_fw(f.payload)
         if fw:
             self.post("firmware", version=fw)
@@ -330,7 +341,7 @@ class Worker(threading.Thread):
             # Started automatically: wait until the headphones are connected to this computer.
             target = mac.strip() or sc.auto_mac()
             if not target:
-                self.post("status", text="No paired WH-1000XM4 found")
+                self.post("status", text="No paired Sony headphones found")
                 self.want_connected = False
                 self.post("disconnected", by_user=True)
                 return
@@ -338,14 +349,15 @@ class Worker(threading.Thread):
                 self._schedule_retry(delay=self.retry_every)
                 return
         if self.demo:
-            link = FakeLink()
-            name = "WH-1000XM4 (demo)"
+            link = FakeLink(self.demo if isinstance(self.demo, str) else "wh-1000xm4")
+            name = f"{link.model_name} (demo)"
         else:
             self.post("status", text="Looking for headphones…")
             ns = argparse.Namespace(mac=mac.strip() or None, channel=int(channel) if channel.strip() else None)
-            mac, ch = sc.resolve_target(ns)
+            mac, ch, gen = sc.resolve_target(ns)
             self.post("status", text=f"Connecting to {mac}…")
-            link = sc.SonyLink(mac, ch, self.timeout)
+            link = sc.SonyLink(mac, ch, self.timeout, generation=gen)
+            link.model = sc.detect_model(sc.device_info(mac).get("Name", ""))
             try:
                 name = sc.device_info(mac).get("Name", "Sony headphones")
             except Exception:
@@ -365,9 +377,9 @@ class Worker(threading.Thread):
             return
         mac = sc.auto_mac()
         if not mac:
-            self.post("detected", mac="", channel=None, source="no paired XM4 found")
+            self.post("detected", mac="", channel=None, source="no paired Sony headphones found")
             return
-        ch = sc.load_cache().get(mac)
+        ch = (sc.load_cache().get(mac) or {}).get("channel")
         self.post("detected", mac=mac, channel=ch,
                   source="saved channel" if ch else "channel will be found on connect")
 
@@ -386,15 +398,15 @@ class Worker(threading.Thread):
 
     def do_refresh(self):
         link = self.need_link()
-        self.handle(link.request(bytes([0x10, 0x00]), expect=0x11))
-        self.handle(link.request(bytes([0x66, 0x02]), expect=0x67))
+        self.handle(link.battery())
+        self.handle(link.asm_status())
         try:
             self.handle(link.request(bytes([0x04, 0x02]), expect=0x05))
         except sc.LinkTimeout as e:
             log.warning("firmware query: %s", e)
 
     def do_set_asm(self, mode: str, level: int, voice: bool):
-        self.need_link().send(sc.build_asm(mode, level, voice))
+        self.need_link().set_asm(mode, level, voice)
 
     def do_raw(self, hex_text: str, expect: str, dtype: str):
         link = self.need_link()
@@ -447,7 +459,7 @@ class App:
         self.suppress = False
         self.level_job = None
 
-        root.title("Sony XM4 Control")
+        root.title("Sony XM Control")
         root.geometry("560x740")
         root.minsize(500, 640)
         root.configure(bg=BG)
@@ -459,7 +471,7 @@ class App:
         # header
         head = ttk.Frame(outer, style="Bg.TFrame")
         head.pack(fill="x")
-        self.title = ttk.Label(head, text="WH-1000XM4", style="Title.TLabel")
+        self.title = ttk.Label(head, text="Sony WH-1000XM", style="Title.TLabel")
         self.title.pack(side="left")
         self.connect_btn = ttk.Button(head, text="Connect", style="Accent.TButton", command=self.toggle_connect)
         self.connect_btn.pack(side="right")
@@ -693,9 +705,9 @@ class App:
             self.root.iconphoto(True, self.icon_img)
         except tk.TclError as e:
             log.debug("window icon: %s", e)
-        title = "Sony XM4 Control"
+        title = "Sony XM Control"
         if self.connected and self.battery is not None:
-            title = f"Sony XM4 · {self.battery}%"
+            title = f"Sony XM · {self.battery}%"
         self.root.title(title)
 
     def hide_window(self):
@@ -996,8 +1008,10 @@ class App:
 
 
 def main():
-    p = argparse.ArgumentParser(description="Small window for controlling Sony WH-1000XM4 headphones.")
-    p.add_argument("--demo", action="store_true", help="simulate headphones (no Bluetooth needed)")
+    p = argparse.ArgumentParser(description="Small window for controlling Sony WH-1000XM4/XM5/XM6 headphones.")
+    p.add_argument("--demo", nargs="?", const="wh-1000xm4", default=None, metavar="MODEL",
+                   choices=sorted(sc.MODELS),
+                   help="simulate headphones (no Bluetooth needed); optional model, e.g. --demo wh-1000xm5")
     p.add_argument("--timeout", type=float, default=5.0)
     p.add_argument("--log-file", default=sc.DEFAULT_LOG)
     p.add_argument("--no-log-file", action="store_true")

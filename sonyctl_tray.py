@@ -171,7 +171,7 @@ MODE_ITEMS = {10: "nc", 11: "ambient", 12: "off"}
 class Tray:
     """Tray icon + notifications. start() returns quickly; check .available / .reason."""
 
-    def __init__(self, on_event, app_name="Sony XM4 Control"):
+    def __init__(self, on_event, app_name="Sony XM Control"):
         self.on_event = on_event
         self.app_name = app_name
         self.conn = None
@@ -184,7 +184,7 @@ class Tray:
         self.revision = 1
         self.service = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
         self.state = {"connected": False, "waiting": False, "battery": None, "charging": False,
-                      "mode": None, "window_visible": True, "name": "WH-1000XM4"}
+                      "mode": None, "window_visible": True, "name": "WH-1000XM"}
 
     # -- lifecycle
     def start(self, register: bool = True) -> bool:
