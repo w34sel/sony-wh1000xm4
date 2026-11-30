@@ -37,7 +37,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "0.2.0"
+VERSION = "2.1.0"
 
 # Vendor services the Headphones Connect app talks to.
 # V1 "MDR control": WH-1000XM2/XM3/XM4 generation.
