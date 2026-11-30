@@ -15,7 +15,7 @@ install -m 755 "$src" "$bin_dir/sonyctl"
 cat > "$app_dir/sonyctl.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Sony XM Control
+Name=NEX (Sony XM)
 Comment=Battery and noise canceling for Sony WH-1000XM4/XM5/XM6
 Exec=$bin_dir/sonyctl gui --connect
 Icon=audio-headphones
@@ -26,7 +26,7 @@ EOF
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$app_dir" 2>/dev/null || true
 
 echo "Installed: $bin_dir/sonyctl"
-echo "App menu:  Sony XM Control"
+echo "App menu:  NEX (Sony XM)"
 case ":$PATH:" in
   *":$bin_dir:"*) echo "Run 'sonyctl' for the window or 'sonyctl battery' etc. in a terminal." ;;
   *) echo "Note: $bin_dir is not on your PATH; run it as $bin_dir/sonyctl or add that folder to PATH." ;;

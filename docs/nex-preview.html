@@ -1,0 +1,45 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin:0; background:#0d0d0d; display:flex; align-items:center; justify-content:center;
+         height:100vh; font-family:"Segoe UI Variable Text","Segoe UI",Inter,sans-serif; }
+  .win { width:440px; background:#171717; color:#f0f0f0; border-radius:12px; padding:22px 22px 16px;
+         box-shadow:0 12px 40px rgba(0,0,0,.6); }
+  .head { display:flex; justify-content:space-between; align-items:flex-start; }
+  .brand { font-size:26px; font-weight:700; letter-spacing:.5px; line-height:1; }
+  .sub { font-size:12px; color:#9a9a9a; margin-top:4px; }
+  .connect { background:#e6e6e6; color:#141414; font-weight:600; font-size:13px; border:0;
+             border-radius:6px; padding:8px 22px; }
+  .status { display:flex; gap:6px; align-items:center; margin:16px 0 12px; font-size:13px; color:#8fae94; }
+  .dot { color:#8fae94; font-size:9px; }
+  .brow { display:flex; justify-content:space-between; align-items:baseline; }
+  .charge { font-size:12px; color:#9a9a9a; }
+  .pct { font-size:30px; font-weight:700; }
+  .bar { height:5px; background:#2b2b2b; border-radius:3px; margin:8px 0 18px; }
+  .bar i { display:block; height:100%; width:72%; background:#d0d0d0; border-radius:3px; }
+  .seg { display:flex; gap:3px; }
+  .seg div { flex:1; text-align:center; font-size:13px; padding:10px 0; background:#242424;
+             color:#9a9a9a; border-radius:4px; }
+  .seg .sel { background:#3a3a3a; color:#f0f0f0; }
+  .lrow { display:flex; justify-content:space-between; font-size:12px; color:#9a9a9a; margin:16px 0 8px; }
+  .slider { height:3px; background:#2b2b2b; border-radius:2px; position:relative; }
+  .slider i { position:absolute; left:95%; top:-4px; width:11px; height:11px; border-radius:50%;
+              background:#e6e6e6; }
+  .voice { display:flex; gap:8px; align-items:center; font-size:13px; color:#f0f0f0; margin-top:14px; }
+  .box { width:14px; height:14px; border:1px solid #555; border-radius:3px; }
+  .details { font-size:13px; color:#9a9a9a; margin-top:16px; }
+  .foot { margin-top:16px; font-size:11px; color:#6a6a6a; }
+</style></head><body>
+  <div class="win">
+    <div class="head"><div><div class="brand">NEX</div><div class="sub">Control Center</div></div>
+      <button class="connect">Disconnect</button></div>
+    <div class="status"><span class="dot">●</span><span>WH-1000XM5 · AA:BB:CC:DD:EE:FF · channel 9</span></div>
+    <div class="brow"><span class="charge">On battery</span><span class="pct">72%</span></div>
+    <div class="bar"><i></i></div>
+    <div class="seg"><div class="sel">Noise canceling</div><div>Ambient sound</div><div>Off</div></div>
+    <div class="lrow"><span>Ambient level</span><span>20</span></div>
+    <div class="slider"><i></i></div>
+    <div class="voice"><span class="box"></span>Focus on voice</div>
+    <div class="details">Details</div>
+    <div class="foot">NEX v2.1 · firmware 2.0.1</div>
+  </div>
+</body></html>

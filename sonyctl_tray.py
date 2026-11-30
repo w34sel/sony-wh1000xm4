@@ -171,7 +171,7 @@ MODE_ITEMS = {10: "nc", 11: "ambient", 12: "off"}
 class Tray:
     """Tray icon + notifications. start() returns quickly; check .available / .reason."""
 
-    def __init__(self, on_event, app_name="Sony XM Control"):
+    def __init__(self, on_event, app_name="NEX"):
         self.on_event = on_event
         self.app_name = app_name
         self.conn = None
