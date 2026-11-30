@@ -80,6 +80,11 @@ Run `python3 sonyctl.py selftest` after changing protocol code.
 
 ## The window (GUI)
 
+The window follows an **Ultra Minimal** design (dark anthracite `#171717`, flat surfaces,
+white text, one near-white accent): big battery number, one segmented mode control, everything
+advanced hidden behind **Details**. It is meant to look like a system utility, not a third-party app.
+Color preview: [docs/nex-preview.png](docs/nex-preview.png).
+
 Keep `sonyctl_gui.py` in the same folder as `sonyctl.py`, then:
 
 ```bash
