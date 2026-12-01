@@ -56,6 +56,7 @@ DEFAULTS = {
     "low_battery_level": 20,
     "full_notify": True,
     "connection_notify": False,
+    "stc_keep_off": False,       # switch speak-to-chat off after connecting and whenever it gets switched on
     "poll_minutes": 5,
     "tray_hint_shown": False,
 }
@@ -96,7 +97,7 @@ def set_autostart(on: bool) -> str | None:
         if on:
             os.makedirs(os.path.dirname(AUTOSTART_FILE), exist_ok=True)
             with open(AUTOSTART_FILE, "w", encoding="utf-8") as f:
-                f.write("[Desktop Entry]\nType=Application\nName=NEX (Sony XM)\n"
+                f.write("[Desktop Entry]\nType=Application\nName=NEX XM Control Center\n"
                         "Comment=Battery and noise canceling for Sony WH-1000XM4/XM5/XM6\n"
                         f"Exec={launch_command()}\nIcon=audio-headphones\nTerminal=false\n"
                         "X-GNOME-Autostart-enabled=true\nX-KDE-autostart-after=panel\n")
@@ -217,6 +218,8 @@ class Worker(threading.Thread):
         self.demo_codec = "LDAC"
         self.demo_vol = 65
         self.demo_stc = False
+        self.stc_keep_off = False
+        self._stc_forced_at = 0.0
         self.codec_target = ("", "")
         # auto-reconnect: keep trying while the user wants a connection
         self.want_connected = False
@@ -294,6 +297,14 @@ class Worker(threading.Thread):
         fw = parse_fw(f.payload)
         if fw:
             self.post("firmware", version=fw)
+        stc = sc._parse_stc(f)
+        if stc is not None:
+            self.post("stc", on=stc, known=True)
+            # keep-off: undo it when it gets switched on (gesture, phone app), at most every 5 s
+            if stc and self.stc_keep_off and time.monotonic() - self._stc_forced_at > 5.0:
+                self._stc_forced_at = time.monotonic()
+                log.info("speak-to-chat was switched on; keeping it off as configured")
+                self.submit("set_stc", False)
 
     def drain(self):
         while self.link and self.link.inbox:
@@ -395,8 +406,9 @@ class Worker(threading.Thread):
         else:
             self.post("disconnected", by_user=True)
 
-    def do_configure(self, auto_reconnect: bool, poll_minutes: float):
+    def do_configure(self, auto_reconnect: bool, poll_minutes: float, stc_keep_off: bool = False):
         self.auto_reconnect = auto_reconnect
+        self.stc_keep_off = bool(stc_keep_off)
         self.poll_every = max(30.0, poll_minutes * 60)
         self.next_poll = min(self.next_poll, time.monotonic() + self.poll_every)
 
@@ -486,6 +498,11 @@ class Worker(threading.Thread):
         st = sc.stc_state(self.link)
         if st is not None:
             self.post("stc", on=st, known=True)
+        else:
+            self.post("stc", on=None, known=True, unsure=True)   # e.g. WH-1000XM4: state can't be read
+        if self.stc_keep_off and st is not False:
+            self._stc_forced_at = time.monotonic()
+            self.do_set_stc(False)
 
     def do_set_stc(self, on):
         if self.demo:
@@ -496,8 +513,10 @@ class Worker(threading.Thread):
             raise sc.LinkError("connect first")
         res = sc.stc_set(self.link, bool(on))
         if res is None:
-            self.post("stc", on=None, known=False)
-            raise sc.LinkError("the headphones did not confirm — this model may not support speak-to-chat")
+            # not confirmed: report it, but keep the connection (a LinkError here would drop the link)
+            log.warning("the headphones did not confirm speak-to-chat (F9 05 01); this model may not support it")
+            self.post("error", msg="speak-to-chat: no confirmation from the headphones")
+            return
         self.post("stc", on=res, known=True)
 
     # -- Bluetooth audio codec (host side: PipeWire / PulseAudio profiles)
@@ -592,7 +611,7 @@ class App:
         self.suppress = False
         self.level_job = None
 
-        root.title("NEX")
+        root.title("NEX XM Control Center")
         root.geometry("450x590")
         root.minsize(410, 540)
         root.configure(bg=BG)
@@ -608,7 +627,7 @@ class App:
         head.pack(fill="x")
         brand = ttk.Frame(head, style="Bg.TFrame")
         brand.pack(side="left")
-        ttk.Label(brand, text="NEX", style="Brand.TLabel").pack(anchor="w")
+        ttk.Label(brand, text="NEX XM", style="Brand.TLabel").pack(anchor="w")
         ttk.Label(brand, text="Control Center", style="Sub.TLabel").pack(anchor="w")
         self.connect_btn = ttk.Button(head, text="Connect", style="Accent.TButton", command=self.toggle_connect)
         self.connect_btn.pack(side="right", ipadx=10)
@@ -692,7 +711,7 @@ class App:
 
         foot = ttk.Frame(outer, style="Bg.TFrame")
         foot.pack(fill="x", side="bottom", pady=(12, 0))
-        self.fw_lbl = ttk.Label(foot, text=f"NEX v{sc.VERSION} · Windows-style utility", style="Muted.TLabel")
+        self.fw_lbl = ttk.Label(foot, text=f"NEX XM Control Center v{sc.VERSION} · Windows-style utility", style="Muted.TLabel")
         self.fw_lbl.pack(side="left")
 
         self.details = ttk.Frame(outer, style="Bg.TFrame")
@@ -814,7 +833,8 @@ class App:
                                      ("auto_connect", "Connect on start")]),
                 ("Connection & alerts", [("auto_reconnect", "Auto-reconnect"), ("low_battery_notify", "Low battery at"),
                                          ("full_notify", "Fully charged alert"),
-                                         ("connection_notify", "Connect / disconnect alerts")])]
+                                         ("connection_notify", "Connect / disconnect alerts"),
+                                         ("stc_keep_off", "Keep speak-to-chat off")])]
         for c, (heading, rows) in enumerate(cols):
             frame = ttk.Frame(tab, style="Bg.TFrame")
             frame.grid(row=0, column=c, sticky="nw", padx=(0, 24))
@@ -877,7 +897,8 @@ class App:
         self.refresh_tray_label()
 
     def apply_worker_settings(self):
-        self.worker.submit("configure", self.settings["auto_reconnect"], float(self.settings["poll_minutes"]))
+        self.worker.submit("configure", self.settings["auto_reconnect"], float(self.settings["poll_minutes"]),
+                           bool(self.settings["stc_keep_off"]))
 
     # -- tray and window
     def start_tray(self):
@@ -921,9 +942,9 @@ class App:
             self.root.iconphoto(True, self.icon_img)
         except tk.TclError as e:
             log.debug("window icon: %s", e)
-        title = "NEX"
+        title = "NEX XM"
         if self.connected and self.battery is not None:
-            title = f"NEX · {self.battery}%"
+            title = f"NEX XM · {self.battery}%"
         self.root.title(title)
 
     def hide_window(self):
@@ -1232,10 +1253,12 @@ class App:
         self.vol_val.configure(text=f"{int(pct)}%" + (" · muted" if muted else ""))
         self.root.after(50, lambda: setattr(self, "suppress", False))
 
-    def on_stc(self, on, known=True):
+    def on_stc(self, on, known=True, unsure=False):
         self.suppress = True
         if on is not None:
             self.stc.set(bool(on))
+        base = "Speak-to-chat (pause when you speak)"
+        self.stc_chk.configure(text=base + (" — state unknown until toggled" if unsure else ""))
         self.stc_chk.state(["!disabled"] if known else ["disabled"])
         self.root.after(50, lambda: setattr(self, "suppress", False))
 
@@ -1286,7 +1309,7 @@ class App:
         self.push_tray_state()
 
     def on_firmware(self, version):
-        self.fw_lbl.configure(text=f"NEX v{sc.VERSION} · firmware {version}")
+        self.fw_lbl.configure(text=f"NEX XM Control Center v{sc.VERSION} · firmware {version}")
 
     def on_codecs(self, current, options):
         self.codec_opts = list(options)

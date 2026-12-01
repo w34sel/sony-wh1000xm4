@@ -16,7 +16,7 @@ ln -sf nex "$bin_dir/sonyctl"   # old name keeps working for upgraders
 cat > "$app_dir/nex.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=NEX — Sony headphones
+Name=NEX XM Control Center
 Comment=Battery, noise canceling and codec for Sony WH-1000XM4/XM5/XM6
 Exec=$bin_dir/nex gui --connect
 Icon=audio-headphones
@@ -27,7 +27,7 @@ EOF
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$app_dir" 2>/dev/null || true
 
 echo "Installed: $bin_dir/nex"
-echo "App menu:  NEX — Sony headphones"
+echo "App menu:  NEX XM Control Center"
 case ":$PATH:" in
   *":$bin_dir:"*) echo "Run 'nex' for the window or 'nex battery' etc. in a terminal." ;;
   *) echo "Note: $bin_dir is not on your PATH; run it as $bin_dir/nex or add that folder to PATH." ;;

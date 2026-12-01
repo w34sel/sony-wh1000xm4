@@ -17,7 +17,7 @@ tar xzf nex-linux-x86_64.tar.gz && cd nex
 ```
 
 This copies the binary to `~/.local/bin/nex`, keeps a `sonyctl` symlink for scripts from
-older versions, and adds **NEX — Sony headphones** to the app menu. The first start takes
+older versions, and adds **NEX XM Control Center** to the app menu. The first start takes
 a second or two while the bundled files unpack.
 
 ## From source

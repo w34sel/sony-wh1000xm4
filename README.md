@@ -1,4 +1,4 @@
-# NEX
+# NEX XM Control Center
 
 **Battery, noise canceling and Bluetooth codec for Sony WH-1000XM4 / XM5 / XM6 on Linux.**
 
@@ -23,7 +23,7 @@ the release build is a single binary with no dependencies.
 
 ```bash
 tar xzf nex-linux-x86_64.tar.gz && cd nex
-./install.sh     # → ~/.local/bin/nex + "NEX — Sony headphones" in the app menu
+./install.sh     # → ~/.local/bin/nex + "NEX XM Control Center" in the app menu
 nex              # opens the window
 ```
 

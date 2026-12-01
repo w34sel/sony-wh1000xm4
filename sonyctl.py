@@ -38,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
 # defined at all and every connect() dies with AttributeError. Raw bytes are
@@ -247,6 +247,7 @@ CMD_NAMES = {
     0x10: "BATTERY_REQUEST", 0x11: "BATTERY_REPLY", 0x13: "BATTERY_NOTIFY",
     0x22: "BATTERY2_REQUEST", 0x23: "BATTERY2_REPLY",  # V2 (XM5/XM6 era)
     0x66: "ASM_GET", 0x67: "ASM_REPLY", 0x68: "ASM_SET", 0x69: "ASM_NOTIFY",
+    0xF8: "STC_SET", 0xF9: "STC_NOTIFY",   # speak-to-chat (seen on WH-1000XM4 fw 3.0.1)
 }
 
 EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT, EXIT_ENV = 0, 1, 2, 3
@@ -481,6 +482,10 @@ def describe_payload(payload: bytes) -> str:
                 voice = "on" if state["voice"] else "off"
                 return (f"{name}: {mode}, ambient level {state['level']}, focus on voice {voice}"
                         f" [protocol {state['generation']}, type 0x{state['subtype']:02x}]")
+        if cmd == 0xF9:
+            st = _parse_stc(payload)
+            if st is not None:
+                return f"{name}: speak-to-chat {'on' if st else 'off'}"
         if cmd == 0x05 and len(payload) >= 3:
             n = payload[2]
             text = payload[3:3 + n].decode("ascii", errors="replace")
@@ -1002,43 +1007,66 @@ def detect_audio_model(tool: str, target: str) -> str | None:
 # Reverse-engineered by the community and confirmed by packet captures
 # (Gadgetbridge #3075, sony-headphones-control #10): the phone sends
 #   F8 05 01 <0|1>                set enabled/disabled
-# the headset answers (and reports state after a plain F8 05 read) with
-#   F9 05 01 <state>   plus unrelated F9 05 00 / 02 notifications we ignore.
+# the headset answers with
+#   F9 05 01 <state>   (the new state; also pushed unprompted when the state is changed on the
+#                       headset itself, e.g. the two-finger touch-and-hold gesture)
+#   F9 05 02 <x>       unrelated companion notification, ignored
+# Verified on a WH-1000XM4 (firmware 3.0.1, protocol v1): set + notify work as above, but the
+# plain read request `F8 05` is NOT answered, so the state cannot be queried — only learned from
+# F9 05 01 notifications.
 
 SPEAK_TO_CHAT_MODELS = frozenset(
     m for m in MODELS if m in ("wh-1000xm4", "wh-1000xm5", "wh-1000xm6",
                                "wf-1000xm4", "wf-1000xm5"))
 
 
-def _parse_stc(payload: bytes):
-    """Pick the enabled flag out of an F9 05 01 <state> notification."""
+def _parse_stc(item):
+    """Pick the enabled flag out of an F9 05 01 <state> notification (bytes or Frame)."""
+    payload = getattr(item, "payload", item)
     if len(payload) >= 4 and payload[0] == 0xF9 and payload[1] == 0x05 and payload[2] == 0x01:
         return payload[3] == 1
     return None
 
 
+def _stc_wait(link: "SonyLink", timeout: float):
+    """Wait for an F9 05 01 notification without sending anything; other frames stay queued."""
+    deadline = time.monotonic() + timeout
+    while True:
+        for i, f in enumerate(link.inbox):
+            state = _parse_stc(f)
+            if state is not None:
+                link.inbox.pop(i)
+                return state
+        if time.monotonic() >= deadline:
+            return None
+        for f in link._read_some(deadline):
+            if f.dtype != DT_ACK:
+                link.inbox.append(f)
+
+
 def stc_state(link: "SonyLink"):
-    """Ask the headphones whether speak-to-chat is currently enabled."""
-    for _ in range(3):  # the headset may first push the unrelated 00/02 notifications
-        try:
-            parsed = _parse_stc(link.request(bytes([0xF8, 0x05]), expect=0xF9))
-        except LinkTimeout:
-            break
-        if parsed is not None:
-            return parsed
-    return None
+    """Ask the headphones whether speak-to-chat is currently enabled.
+
+    Returns None when the headset doesn't answer the read request (the WH-1000XM4 never does);
+    that is remembered per connection so the refresh doesn't stall on it every time.
+    """
+    pending = _stc_wait(link, 0.0)          # a notification we already received
+    if pending is not None:
+        return pending
+    if getattr(link, "stc_read_unsupported", False):
+        return None
+    link.send(bytes([0xF8, 0x05]))
+    state = _stc_wait(link, min(link.timeout, 2.0))
+    if state is None:
+        link.stc_read_unsupported = True
+        log.info("speak-to-chat state can't be read on this model; it will be learned from notifications")
+    return state
 
 
 def stc_set(link: "SonyLink", on: bool):
-    """Enable or disable speak-to-chat and confirm via the F9 notification."""
-    for _ in range(3):
-        try:
-            parsed = _parse_stc(link.request(bytes([0xF8, 0x05, 0x01, 1 if on else 0]), expect=0xF9))
-        except LinkTimeout:
-            break
-        if parsed is not None:
-            return parsed
-    return None
+    """Enable or disable speak-to-chat and confirm via the F9 05 01 notification (sent once)."""
+    link.send(bytes([0xF8, 0x05, 0x01, 1 if on else 0]))
+    return _stc_wait(link, min(link.timeout, 3.0))
 
 
 # --------------------------------------------------------------------------- Output volume
@@ -1755,8 +1783,28 @@ def cmd_selftest(args) -> int:
           and _parse_stc(b"\xf9\x05\x01\x00") is False
           and _parse_stc(b"\xf9\x05\x02\x00") is None
           and _parse_stc(b"\xf9\x05") is None
+          and _parse_stc(Frame(DT_MDR, 0, b"\xf9\x05\x01\x01", True, b"")) is True
           and SPEAK_TO_CHAT_MODELS >= {"wh-1000xm4", "wh-1000xm5", "wh-1000xm6"}
           and not any("xm3" in m for m in SPEAK_TO_CHAT_MODELS))
+    class _FakeLink:  # replays what a WH-1000XM4 sent: F9 05 02 first, the 05 01 state a bit later
+        def __init__(self, frames):
+            self.inbox, self.sent, self.timeout, self._frames = [], [], 0.3, list(frames)
+
+        def send(self, payload, dtype=DT_MDR, wait_ack=True):
+            self.sent.append(payload)
+
+        def _read_some(self, deadline):
+            return [self._frames.pop(0)] if self._frames else []
+
+    _fr = lambda b: Frame(DT_MDR, 0, bytes(b), True, b"")
+    _fl = _FakeLink([_fr(b"\xf9\x05\x02\x00"), _fr(b"\xf9\x05\x01\x00")])
+    _r1 = stc_set(_fl, False)
+    _fl2 = _FakeLink([_fr(b"\xf5\x05\x00\x00")])
+    _r2 = stc_state(_fl2)
+    check("speak-to-chat set sends once and skips F9 05 02",
+          _r1 is False and _fl.sent == [b"\xf8\x05\x01\x00"]
+          and _r2 is None and getattr(_fl2, "stc_read_unsupported", False)
+          and [f.payload for f in _fl2.inbox] == [b"\xf5\x05\x00\x00"])
     _devs = [{"name": "bluez_output.44_23_25_C5_BB_8B.1", "id": 54,
               "volume": {"channels": {"*": 0.65}}, "mute": {"value": False}},
              {"name": "bluez_output.AA_BB_CC_DD_EE_FF.1", "id": 7,
