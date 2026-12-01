@@ -37,7 +37,32 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
+
+# Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
+# defined at all and every connect() dies with AttributeError. The kernel does
+# not care: the constants are plain numbers, and for a socket family Python
+# does not know, connect() accepts the sockaddr as raw bytes.
+AF_BLUETOOTH = getattr(socket, "AF_BLUETOOTH", 31)
+BTPROTO_RFCOMM = getattr(socket, "BTPROTO_RFCOMM", 3)
+BT_NATIVE = hasattr(socket, "AF_BLUETOOTH")
+
+
+def _pack_rc(mac: str, channel: int) -> bytes:
+    """sockaddr_rc: u16 family (LE), 6-byte bdaddr (big-endian MAC reversed), u8 channel, pad."""
+    addr = bytes(int(b, 16) for b in reversed(mac.split(":")))
+    return bytes([AF_BLUETOOTH & 0xFF, AF_BLUETOOTH >> 8]) + addr + bytes([channel, 0])
+
+
+def rfcomm_socket() -> socket.socket:
+    return socket.socket(AF_BLUETOOTH, socket.SOCK_STREAM, BTPROTO_RFCOMM)
+
+
+def rc_address(mac: str, channel: int):
+    """Address for connect(): native tuple if this Python knows Bluetooth,
+    raw sockaddr_rc bytes otherwise."""
+    return (mac, channel) if BT_NATIVE else _pack_rc(mac, channel)
+
 
 # Vendor services the Headphones Connect app talks to.
 # V1 "MDR control": WH-1000XM2/XM3/XM4 generation.
@@ -490,10 +515,10 @@ class SonyLink:
     def connect(self) -> None:
         log.info("connecting to %s, RFCOMM channel %d", self.mac, self.channel)
         t0 = time.monotonic()
-        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+        s = rfcomm_socket()
         s.settimeout(self.timeout)
         try:
-            s.connect((self.mac, self.channel))
+            s.connect(rc_address(self.mac, self.channel))
         except OSError as e:
             s.close()
             log.debug("connect failed after %.0f ms: %r", (time.monotonic() - t0) * 1000, e)
@@ -1192,14 +1217,12 @@ def cmd_doctor(args) -> int:
 
     if platform.system() != "Linux":
         add("FAIL", "Linux required", "this tool uses Linux Bluetooth sockets")
-    if hasattr(socket, "AF_BLUETOOTH") and hasattr(socket, "BTPROTO_RFCOMM"):
-        try:
-            socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM).close()
-            add("PASS", "Bluetooth sockets", "Python can open RFCOMM sockets")
-        except OSError as e:
-            add("FAIL", "Bluetooth sockets", explain_oserror(e))
-    else:
-        add("FAIL", "Bluetooth sockets", "this Python build has no AF_BLUETOOTH support")
+    try:
+        rfcomm_socket().close()
+        add("PASS", "Bluetooth sockets", "RFCOMM sockets available"
+            + ("" if BT_NATIVE else " (raw sockaddr fallback, this Python lacks AF_BLUETOOTH)"))
+    except OSError as e:
+        add("FAIL", "Bluetooth sockets", explain_oserror(e))
 
     if shutil.which("rfkill"):
         rc, out = run(["rfkill", "list", "bluetooth"])
@@ -1430,6 +1453,8 @@ def cmd_selftest(args) -> int:
         print(f"[{'PASS' if cond else 'FAIL'}] {name}")
         failures += 0 if cond else 1
 
+    check("rfcomm raw sockaddr", _pack_rc("80:E2:69:AA:BB:CC", 22) == b"\x1f\x00\xcc\xbb\xaa\x69\xe2\x80\x16\x00"
+          and (rc_address("80:E2:69:AA:BB:CC", 22) == ("80:E2:69:AA:BB:CC", 22)) == BT_NATIVE)
     check("codec names", codec_from_profile("a2dp_sink_ldac") == "LDAC"
           and codec_from_profile("bluez_output.aptx_hd") == "aptX HD"
           and codec_from_profile("x", "Hands-Free (codec LC3)") == "LC3"
