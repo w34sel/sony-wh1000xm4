@@ -96,7 +96,7 @@ python3 sonyctl_gui.py --connect    # connect automatically on start
 
 - **Battery** bar (green/amber/red) with charging state. It updates by itself when the headphones report a change.
 - **Sound control:** Noise canceling / Ambient sound / Off. The ambient level slider and "Focus on voice" are active in Ambient mode. Pressing the NC button on the headphones updates the window too.
-- **Bluetooth audio codec:** a dropdown shows the codec the system negotiated (SBC / AAC / LDAC / LC3 / aptX) and switching it picks the matching PipeWire/PulseAudio A2DP profile — the same lever as `sonyctl codec --set LDAC`. Note: multipoint blocks LDAC.
+- **Bluetooth audio codec:** a dropdown shows the codec the system negotiated (SBC / AAC / LDAC / LC3 / aptX) and switching it picks the matching PipeWire/PulseAudio A2DP profile — the same lever as `sonyctl codec --set LDAC`. Only codecs the *detected model* actually has are offered (XM6-only LC3 stays hidden on an XM5). Note: multipoint blocks LDAC.
 - **Log tab:** live log, with *Detail* switching between normal and raw-byte view, plus Clear / Copy (to paste to me) / Open log (opens the log folder).
 - **Raw command tab:** send any payload and see the decoded reply.
 - MAC and channel fields: leave blank to auto-detect.

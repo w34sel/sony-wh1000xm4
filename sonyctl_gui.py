@@ -38,9 +38,6 @@ import sonyctl_tray as traymod  # noqa: E402
 
 log = sc.log
 MODES = [("nc", "Noise canceling"), ("ambient", "Ambient sound"), ("off", "Off")]
-DEMO_CODECS = [("ldac", "High Fidelity Playback (A2DP Sink, codec LDAC)"),
-               ("aac", "Bluetooth Music (A2DP Sink, codec AAC)"),
-               ("sbc", "High Fidelity Playback (A2DP Sink, codec SBC)")]
 
 # --------------------------------------------------------------------------- settings
 
@@ -417,17 +414,26 @@ class Worker(threading.Thread):
     # -- Bluetooth audio codec (host side: PipeWire / PulseAudio profiles)
     def do_codecs(self):
         if self.demo:
-            self.post("codecs", current=self.demo_codec, options=DEMO_CODECS)
+            model = self.demo if isinstance(self.demo, str) else "wh-1000xm4"
+            opts = sc.demo_codecs_for_model(model)
+            if not sc.codec_supported_by(model, self.demo_codec):
+                self.demo_codec = sc.codec_from_profile(*opts[-1])
+            self.post("codecs", current=self.demo_codec, options=opts)
             return
         tool, target, current, opts = sc.audio_profiles()
         self.codec_target = (tool, target)
+        model = getattr(self.link, "model", None) if self.link else sc.detect_audio_model(tool, target)
+        hidden = [(p, d) for p, d in opts if not sc.codec_supported_by(model, sc.codec_from_profile(p, d))]
+        if hidden:
+            log.debug("not offered for %s: %s", model, ", ".join(sc.codec_from_profile(p, d) for p, d in hidden))
+        opts = [(p, d) for p, d in opts if sc.codec_supported_by(model, sc.codec_from_profile(p, d))]
         self.post("codecs", current=current, options=opts)
 
     def do_set_codec(self, profile: str):
         if self.demo:
             self.demo_codec = sc.codec_from_profile(profile)
             log.info("demo: audio codec set to %s", self.demo_codec)
-            self.post("codecs", current=self.demo_codec, options=DEMO_CODECS)
+            self.do_codecs()
             return
         tool, target = getattr(self, "codec_target", ("", ""))
         if not tool:

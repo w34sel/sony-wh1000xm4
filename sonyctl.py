@@ -725,6 +725,28 @@ def codec_from_profile(profile: str, desc: str = "") -> str:
     return desc or profile
 
 
+AUDIO_CODECS = {"SBC", "SBC XQ", "AAC", "LDAC", "LC3", "LC3plus",
+                "aptX", "aptX HD", "aptX Adaptive", "aptX Low Latency"}
+
+
+def codec_supported_by(model_key: str | None, codec: str) -> bool:
+    """Gate a codec on the detected model's spec table (e.g. LC3 exists on the XM6 only).
+    Unknown models, unknown names and non-codec profiles (Off, Hands-Free) always pass."""
+    if not model_key or model_key not in MODELS or codec not in AUDIO_CODECS:
+        return True
+    return codec in MODELS[model_key].get("codecs", "")
+
+
+def demo_codecs_for_model(model_key: str) -> list[tuple[str, str]]:
+    """Plausible codec profiles for the demo headphones, straight from the model table."""
+    out = []
+    for codec in MODELS[model_key].get("codecs", "").split(","):
+        codec = codec.strip().split(" ")[0]
+        if codec:
+            out.append((codec.lower(), f"High Fidelity Playback (A2DP Sink, codec {codec})"))
+    return out
+
+
 def parse_pactl_cards(text: str) -> list[tuple[str, str, list[tuple[str, str]]]]:
     """Parse `pactl list cards`: (card_name, active_profile, [(profile, description)])
     for Bluetooth audio cards that offer an A2DP profile."""
@@ -798,12 +820,25 @@ def set_audio_codec(tool: str, target: str, profile: str) -> tuple[bool, str]:
     return rc == 0, (detail[0] if detail else f"exit code {rc}")
 
 
+def detect_audio_model(tool: str, target: str) -> str | None:
+    """Model key for the Bluetooth device behind an audio-server card name (pactl only)."""
+    if tool == "pactl" and target.startswith("bluez_card."):
+        mac = target[len("bluez_card."):].replace("_", ":")
+        try:
+            return detect_model(device_info(mac).get("Name", ""))
+        except Exception:
+            return None
+    return None
+
+
 def cmd_codec(args) -> int:
     tool, target, current, opts = audio_profiles()
     if not tool:
         print("No Bluetooth audio output found. Connect the headphones as an audio device first,")
         print("and make sure PipeWire (wpctl) or PulseAudio (pactl) is running.")
         return EXIT_ENV
+    model = detect_audio_model(tool, target)
+    opts = [(p, d) for p, d in opts if codec_supported_by(model, codec_from_profile(p, d))]
     if args.set:
         want = args.set.strip().lower()
         match = next(((p, d) for p, d in opts if want in p.lower() or want in codec_from_profile(p, d).lower()), None)
@@ -1348,6 +1383,14 @@ def cmd_selftest(args) -> int:
           and codec_from_profile("bluez_output.aptx_hd") == "aptX HD"
           and codec_from_profile("x", "Hands-Free (codec LC3)") == "LC3"
           and codec_from_profile("headset_audio_pro", "Pro Audio") == "Pro Audio")
+    check("codec model gating", not codec_supported_by("wh-1000xm5", "LC3")
+          and codec_supported_by("wh-1000xm6", "LC3")
+          and codec_supported_by("wh-1000xm4", "LDAC")
+          and not codec_supported_by("wh-1000xm6", "aptX")
+          and codec_supported_by("wh-1000xm5", "Off") and codec_supported_by(None, "LC3"))
+    check("demo codecs follow the model table",
+          [c for c, _ in demo_codecs_for_model("wh-1000xm5")] == ["sbc", "aac", "ldac"]
+          and demo_codecs_for_model("wh-1000xm6")[-1][0] == "lc3")
     pactl_sample = (
         "Card #34\n\tName: bluez_card.AA_BB_CC_DD_EE_FF\n\tDriver: module-bluez5-device.c\n"
         "\tProfiles:\n\t\toff: Off\n\t\t\tinput:pro-audio=false\n"
