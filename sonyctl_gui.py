@@ -477,13 +477,13 @@ class QueueHandler(logging.Handler):
 
 # --------------------------------------------------------------------------- window
 
-# Ultra Minimal palette: anthracite window, dark-grey surfaces, white text,
-# near-white accent, desaturated signal colours, no traffic lights.
-BG, CARD, FIELD, HOVER, PRESS, SEL = "#171717", "#202020", "#252525", "#2a2a2a", "#333333", "#3a3a3a"
-FG, MUTED = "#f0f0f0", "#9a9a9a"
-ACCENT = "#e6e6e6"
-OK, WARN, BAD = "#8fae94", "#b58a55", "#b05a52"
-BATT_OK = "#d0d0d0"
+# Midnight palette: blue-tinted anthracite, card surfaces, one electric-blue
+# accent as the only saturated moment, GitHub-dark signal colours.
+BG, CARD, FIELD, HOVER, PRESS, SEL = "#0d1117", "#161b22", "#1c2128", "#262c34", "#2d333b", "#262c36"
+FG, MUTED = "#e6edf3", "#8b949e"
+ACCENT = "#4f7cff"
+OK, WARN, BAD = "#3fb950", "#d29922", "#f85149"
+BATT_OK = ACCENT
 
 
 class App:
@@ -504,8 +504,8 @@ class App:
         self.level_job = None
 
         root.title("NEX")
-        root.geometry("440x560")
-        root.minsize(400, 520)
+        root.geometry("450x590")
+        root.minsize(410, 540)
         root.configure(bg=BG)
         self.expanded = False
         self.model_name = "Sony headphones"
@@ -531,19 +531,21 @@ class App:
         self.status = ttk.Label(statusrow, text="Not connected", style="Muted.TLabel")
         self.status.pack(side="left", padx=(6, 0))
 
-        # battery: big number, one thin quiet line under it
-        brow = ttk.Frame(outer, style="Bg.TFrame")
-        brow.pack(fill="x")
-        self.batt_lbl = ttk.Label(brow, text="—", style="Big.TLabel")
+        # battery card: big number, one thin quiet line
+        batt_card = ttk.Frame(outer, style="Card.TFrame", padding=(16, 12))
+        batt_card.pack(fill="x", pady=(4, 0))
+        self.batt_lbl = ttk.Label(batt_card, text="—", style="CardBig.TLabel")
         self.batt_lbl.pack(side="right", padx=(12, 0))
-        self.charge_lbl = ttk.Label(brow, text="", style="Muted.TLabel")
+        self.charge_lbl = ttk.Label(batt_card, text="", style="Card.TLabel")
         self.charge_lbl.pack(side="left")
-        self.batt_bar = ttk.Progressbar(outer, maximum=100, style="Batt.Horizontal.TProgressbar")
-        self.batt_bar.pack(fill="x", pady=(6, 16))
+        self.batt_bar = ttk.Progressbar(batt_card, maximum=100, style="Batt.Horizontal.TProgressbar")
+        self.batt_bar.pack(fill="x", pady=(8, 0))
 
-        # sound: one segmented control, level and voice directly below
+        # sound card: one segmented control, level and voice directly below
         self.mode = tk.StringVar(value="nc")
-        mrow = ttk.Frame(outer, style="Bg.TFrame")
+        sound_card = ttk.Frame(outer, style="Card.TFrame", padding=(16, 14))
+        sound_card.pack(fill="x", pady=(14, 0))
+        mrow = ttk.Frame(sound_card, style="Card.TFrame")
         mrow.pack(fill="x")
         self.mode_btns = []
         for key, label in MODES:
@@ -551,23 +553,25 @@ class App:
                                 style="Seg.Toolbutton", command=self.mode_changed)
             b.pack(side="left", fill="x", expand=True, padx=(0, 3) if key != MODES[-1][0] else 0)
             self.mode_btns.append(b)
-        lrow = ttk.Frame(outer, style="Bg.TFrame")
-        lrow.pack(fill="x", pady=(16, 0))
-        ttk.Label(lrow, text="Ambient level", style="Muted.TLabel").pack(side="left")
-        self.level_val = ttk.Label(lrow, text="20", style="Muted.TLabel", width=3, anchor="e")
+        lrow = ttk.Frame(sound_card, style="Card.TFrame")
+        lrow.pack(fill="x", pady=(14, 0))
+        ttk.Label(lrow, text="Ambient level", style="Card.TLabel").pack(side="left")
+        self.level_val = ttk.Label(lrow, text="20", style="Card.TLabel", width=3, anchor="e")
         self.level_val.pack(side="right")
         self.level = tk.IntVar(value=20)
-        self.level_scale = ttk.Scale(outer, from_=1, to=20, variable=self.level, command=self.level_moved)
-        self.level_scale.pack(fill="x", pady=(6, 0))
+        self.level_scale = ttk.Scale(sound_card, from_=1, to=20, variable=self.level,
+                                     command=self.level_moved, style="Card.Horizontal.TScale")
+        self.level_scale.pack(fill="x", pady=(8, 0))
         self.voice = tk.BooleanVar(value=False)
-        self.voice_chk = ttk.Checkbutton(outer, text="Focus on voice", variable=self.voice,
-                                         style="Bg.TCheckbutton", command=self.apply_asm)
-        self.voice_chk.pack(anchor="w", pady=(12, 0))
+        self.voice_chk = ttk.Checkbutton(sound_card, text="Focus on voice", variable=self.voice,
+                                         style="Card.TCheckbutton", command=self.apply_asm)
+        self.voice_chk.pack(anchor="w", pady=(10, 0))
+        ttk.Separator(sound_card, orient="horizontal").pack(fill="x", pady=(12, 0))
 
         # Bluetooth audio codec (host side: PipeWire/PulseAudio select the A2DP profile)
-        crow = ttk.Frame(outer, style="Bg.TFrame")
-        crow.pack(fill="x", pady=(14, 0))
-        self.codec_lbl = ttk.Label(crow, text="Bluetooth audio", style="Muted.TLabel")
+        crow = ttk.Frame(sound_card, style="Card.TFrame")
+        crow.pack(fill="x", pady=(12, 0))
+        self.codec_lbl = ttk.Label(crow, text="Bluetooth audio", style="Card.TLabel")
         self.codec_lbl.pack(side="left")
         self.codec = ttk.Combobox(crow, state="disabled", width=30)
         self.codec.pack(side="right")
@@ -624,14 +628,14 @@ class App:
                    command=lambda: self.logbox.delete("1.0", "end")).pack(side="right")
         box = ttk.Frame(logtab, style="Bg.TFrame")
         box.pack(fill="both", expand=True)
-        self.logbox = tk.Text(box, height=10, bg="#141414", fg="#d8d8d8", insertbackground=FG, relief="flat",
+        self.logbox = tk.Text(box, height=10, bg="#0a0e14", fg="#c9d1d9", insertbackground=FG, relief="flat",
                               font=("monospace", 9), wrap="word", padx=6, pady=4, borderwidth=0,
-                              highlightthickness=1, highlightbackground="#2a2a2a")
+                              highlightthickness=1, highlightbackground="#30363d")
         sb = ttk.Scrollbar(box, command=self.logbox.yview)
         self.logbox.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.logbox.pack(side="left", fill="both", expand=True)
-        self.logbox.tag_configure("DEBUG", foreground="#6a6a6a")
+        self.logbox.tag_configure("DEBUG", foreground="#6e7681")
         self.logbox.tag_configure("WARNING", foreground=WARN)
         self.logbox.tag_configure("ERROR", foreground=BAD)
 
@@ -661,11 +665,11 @@ class App:
         self.expanded = not self.expanded
         if self.expanded:
             self.details.pack(fill="both", expand=True)
-            self.root.geometry("620x780")
+            self.root.geometry("640x840")
             self.details_btn.configure(text="Hide details")
         else:
             self.details.forget()
-            self.root.geometry("440x560")
+            self.root.geometry("450x590")
             self.details_btn.configure(text="Details")
 
     # -- settings panel
@@ -867,60 +871,64 @@ class App:
         fam = self.font_family = self._font()
         s = ttk.Style(self.root)
         s.theme_use("clam")
-        s.configure(".", background=BG, foreground=FG, fieldbackground=FIELD, bordercolor="#333333",
-                    lightcolor=BG, darkcolor=BG, troughcolor="#2b2b2b", focuscolor=CARD,
+        s.configure(".", background=BG, foreground=FG, fieldbackground=FIELD, bordercolor="#30363d",
+                    lightcolor=BG, darkcolor=BG, troughcolor="#21262d", focuscolor=CARD,
                     font=(fam, 10))
         s.configure("Bg.TFrame", background=BG)
         s.configure("Card.TFrame", background=CARD)
         s.configure("TLabel", background=BG, foreground=FG)
+        s.configure("Card.TLabel", background=CARD, foreground=FG)
         s.configure("Brand.TLabel", background=BG, foreground=FG, font=(fam, 20, "bold"))
         s.configure("Sub.TLabel", background=BG, foreground=MUTED, font=(fam, 9))
         s.configure("Muted.TLabel", background=BG, foreground=MUTED)
         s.configure("Big.TLabel", background=BG, foreground=FG, font=(fam, 24, "bold"))
+        s.configure("CardBig.TLabel", background=CARD, foreground=FG, font=(fam, 24, "bold"))
         # buttons: flat surfaces a hair brighter than the background; only hover tells you
-        s.configure("TButton", background="#242424", foreground=FG, padding=(12, 6),
+        s.configure("TButton", background="#21262d", foreground=FG, padding=(12, 6),
                     borderwidth=0, relief="flat", font=(fam, 10))
-        s.map("TButton", background=[("disabled", "#1d1d1d"), ("pressed", PRESS), ("active", HOVER)],
-              foreground=[("disabled", "#5a5a5a")])
+        s.map("TButton", background=[("disabled", "#151a21"), ("pressed", PRESS), ("active", HOVER)],
+              foreground=[("disabled", "#545d68")])
         s.configure("Ghost.TButton", background=BG, foreground=MUTED, padding=(2, 4))
         s.map("Ghost.TButton", background=[("active", BG), ("pressed", BG)],
-              foreground=[("active", FG), ("pressed", FG)])
+              foreground=[("active", ACCENT), ("pressed", ACCENT)])
         s.configure("Small.TButton", padding=(8, 3))
-        # the one bright moment: near-white Connect button
-        s.configure("Accent.TButton", background=ACCENT, foreground="#141414", font=(fam, 10, "bold"))
+        # the one bright moment: electric-blue Connect button
+        s.configure("Accent.TButton", background=ACCENT, foreground="#ffffff", font=(fam, 10, "bold"))
         s.map("Accent.TButton",
-              background=[("disabled", "#3a3a3a"), ("pressed", "#cfcfcf"), ("active", "#f7f7f7")],
-              foreground=[("disabled", "#7a7a7a"), ("pressed", "#141414"), ("active", "#141414")])
-        # segmented mode control: selected = slightly brighter surface, never a colour
-        s.configure("Seg.Toolbutton", background="#242424", foreground=MUTED, padding=(8, 9),
+              background=[("disabled", "#2d3646"), ("pressed", "#3f66d6"), ("active", "#628cff")],
+              foreground=[("disabled", "#7d8590"), ("pressed", "#ffffff"), ("active", "#ffffff")])
+        # segmented mode control: selected = solid accent, everything else stays quiet
+        s.configure("Seg.Toolbutton", background=FIELD, foreground=MUTED, padding=(8, 9),
                     anchor="center", borderwidth=0, focuscolor=CARD, font=(fam, 10))
         s.map("Seg.Toolbutton",
-              background=[("disabled", "#1d1d1d"), ("selected", SEL), ("active", HOVER)],
-              foreground=[("disabled", "#5a5a5a"), ("selected", FG), ("active", FG)])
+              background=[("disabled", "#151a21"), ("selected", ACCENT), ("active", HOVER)],
+              foreground=[("disabled", "#545d68"), ("selected", "#ffffff"), ("active", FG)])
         s.configure("Bg.TCheckbutton", background=BG, foreground=FG, focuscolor=BG)
-        s.map("Bg.TCheckbutton", background=[("active", BG)], foreground=[("disabled", "#5a5a5a")])
+        s.map("Bg.TCheckbutton", background=[("active", BG)], foreground=[("disabled", "#545d68")])
         s.configure("Card.TCheckbutton", background=CARD, foreground=FG)
-        s.map("Card.TCheckbutton", background=[("active", CARD)], foreground=[("disabled", "#5a5a5a")])
-        # battery: one thin quiet line; only low battery is allowed to show colour
-        s.configure("Batt.Horizontal.TProgressbar", background=BATT_OK, troughcolor="#2b2b2b",
-                    thickness=5, borderwidth=0, lightcolor=BATT_OK, darkcolor=BATT_OK)
+        s.map("Card.TCheckbutton", background=[("active", CARD)], foreground=[("disabled", "#545d68")])
+        s.configure("TSeparator", background="#30363d")
+        # battery: one thin quiet line in the accent colour; only low battery changes hue
+        s.configure("Batt.Horizontal.TProgressbar", background=BATT_OK, troughcolor="#21262d",
+                    thickness=6, borderwidth=0, lightcolor=BATT_OK, darkcolor=BATT_OK)
         # tabs: text only, a faint highlight when selected
         s.configure("TNotebook", background=BG, borderwidth=0)
         s.configure("TNotebook.Tab", background=BG, foreground=MUTED, padding=(4, 6),
                     lightcolor=BG, bordercolor=BG, focuscolor=BG, font=(fam, 10))
-        s.map("TNotebook.Tab", background=[("selected", "#202020")],
-              foreground=[("selected", FG), ("active", "#c8c8c8")],
-              bordercolor=[("selected", "#202020")], lightcolor=[("selected", "#202020")])
+        s.map("TNotebook.Tab", background=[("selected", CARD)],
+              foreground=[("selected", FG), ("active", ACCENT)],
+              bordercolor=[("selected", CARD)], lightcolor=[("selected", CARD)])
         s.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
                     borderwidth=1, relief="flat", padding=5)
-        s.map("TEntry", bordercolor=[("focus", "#6a6a6a")], fieldbackground=[("disabled", "#1d1d1d")])
+        s.map("TEntry", bordercolor=[("focus", ACCENT)], fieldbackground=[("disabled", "#151a21")])
         s.configure("TSpinbox", fieldbackground=FIELD, foreground=FG, arrowcolor=MUTED, borderwidth=1)
-        s.configure("TCombobox", fieldbackground=FIELD, background="#242424", foreground=FG,
+        s.configure("TCombobox", fieldbackground=FIELD, background="#21262d", foreground=FG,
                     arrowcolor=MUTED, borderwidth=1)
         s.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", FG)],
-              selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", FG)])
-        s.configure("TScale", background=BG, troughcolor="#2b2b2b")
-        s.configure("Horizontal.TScale", background=BG, troughcolor="#2b2b2b")
+              selectbackground=[("readonly", ACCENT)], selectforeground=[("readonly", "#ffffff")])
+        s.configure("TScale", background=BG, troughcolor="#21262d")
+        s.configure("Horizontal.TScale", background=BG, troughcolor="#21262d")
+        s.configure("Card.Horizontal.TScale", background=CARD, troughcolor="#21262d")
         self.root.option_add("*TCombobox*Listbox.background", FIELD)
         self.root.option_add("*TCombobox*Listbox.foreground", FG)
         self.root.option_add("*TCombobox*Listbox.selectBackground", SEL)
