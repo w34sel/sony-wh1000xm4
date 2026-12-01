@@ -38,6 +38,9 @@ import sonyctl_tray as traymod  # noqa: E402
 
 log = sc.log
 MODES = [("nc", "Noise canceling"), ("ambient", "Ambient sound"), ("off", "Off")]
+DEMO_CODECS = [("ldac", "High Fidelity Playback (A2DP Sink, codec LDAC)"),
+               ("aac", "Bluetooth Music (A2DP Sink, codec AAC)"),
+               ("sbc", "High Fidelity Playback (A2DP Sink, codec SBC)")]
 
 # --------------------------------------------------------------------------- settings
 
@@ -211,9 +214,11 @@ class FakeLink:
 class Worker(threading.Thread):
     def __init__(self, ui: queue.Queue, demo: bool, timeout: float):
         super().__init__(daemon=True)
-        self.ui, self.demo, self.timeout = ui, demo, timeout
+        self.ui,        self.demo, self.timeout = ui, demo, timeout
         self.cmds: queue.Queue = queue.Queue()
         self.link = None
+        self.demo_codec = "LDAC"
+        self.codec_target = ("", "")
         # auto-reconnect: keep trying while the user wants a connection
         self.want_connected = False
         self.auto_reconnect = True
@@ -404,6 +409,34 @@ class Worker(threading.Thread):
             self.handle(link.request(bytes([0x04, 0x02]), expect=0x05))
         except sc.LinkTimeout as e:
             log.warning("firmware query: %s", e)
+        try:
+            self.do_codecs()
+        except Exception as e:  # codec row is best-effort, never break the refresh
+            log.debug("codec query: %s", e)
+
+    # -- Bluetooth audio codec (host side: PipeWire / PulseAudio profiles)
+    def do_codecs(self):
+        if self.demo:
+            self.post("codecs", current=self.demo_codec, options=DEMO_CODECS)
+            return
+        tool, target, current, opts = sc.audio_profiles()
+        self.codec_target = (tool, target)
+        self.post("codecs", current=current, options=opts)
+
+    def do_set_codec(self, profile: str):
+        if self.demo:
+            self.demo_codec = sc.codec_from_profile(profile)
+            log.info("demo: audio codec set to %s", self.demo_codec)
+            self.post("codecs", current=self.demo_codec, options=DEMO_CODECS)
+            return
+        tool, target = getattr(self, "codec_target", ("", ""))
+        if not tool:
+            raise sc.LinkError("no Bluetooth audio output found")
+        ok, msg = sc.set_audio_codec(tool, target, profile)
+        log.info("audio codec %s → %s: %s", profile, "ok" if ok else "failed", msg)
+        if not ok:
+            self.post("error", msg=f"codec switch failed: {msg}")
+        self.do_codecs()
 
     def do_set_asm(self, mode: str, level: int, voice: bool):
         self.need_link().set_asm(mode, level, voice)
@@ -525,6 +558,16 @@ class App:
                                          style="Bg.TCheckbutton", command=self.apply_asm)
         self.voice_chk.pack(anchor="w", pady=(12, 0))
 
+        # Bluetooth audio codec (host side: PipeWire/PulseAudio select the A2DP profile)
+        crow = ttk.Frame(outer, style="Bg.TFrame")
+        crow.pack(fill="x", pady=(14, 0))
+        self.codec_lbl = ttk.Label(crow, text="Bluetooth audio", style="Muted.TLabel")
+        self.codec_lbl.pack(side="left")
+        self.codec = ttk.Combobox(crow, state="disabled", width=30)
+        self.codec.pack(side="right")
+        self.codec.bind("<<ComboboxSelected>>", self.codec_changed)
+        self.codec_opts: list[tuple[str, str]] = []
+
         # details: everything advanced (device, settings, log, raw) hidden by default
         self.details_btn = ttk.Button(outer, text="Details", style="Ghost.TButton", command=self.toggle_details)
         self.details_btn.pack(anchor="w", pady=(16, 0))
@@ -557,7 +600,7 @@ class App:
         self.conn_hint = ttk.Label(conn, text="detecting…", style="Muted.TLabel")
         self.conn_hint.pack(side="left", padx=8)
         self.refresh_btn = ttk.Button(devtab, text="Refresh", style="Ghost.TButton",
-                                      command=lambda: self.worker.submit("refresh"))
+                                      command=lambda: (self.worker.submit("refresh"), self.worker.submit("codecs")))
         self.refresh_btn.pack(anchor="w", pady=(14, 0))
 
         self._build_settings(settab)
@@ -1065,6 +1108,30 @@ class App:
 
     def on_firmware(self, version):
         self.fw_lbl.configure(text=f"NEX v{sc.VERSION} · firmware {version}")
+
+    def on_codecs(self, current, options):
+        self.codec_opts = list(options)
+        sel = next((i for i, (p, d) in enumerate(self.codec_opts)
+                    if p == current or sc.codec_from_profile(p, d) == current), -1)
+        if not self.codec_opts:
+            self.codec.configure(values=[], state="disabled")
+            self.codec_lbl.configure(text="Bluetooth audio")
+            return
+        names = [d if d and sc.codec_from_profile(p, d) in d else (d or sc.codec_from_profile(p, d))
+                 for p, d in self.codec_opts]
+        self.codec.configure(values=names, state="readonly")
+        if sel >= 0:
+            self.codec.current(sel)
+            self.codec_lbl.configure(text=f"Bluetooth audio · {sc.codec_from_profile(*self.codec_opts[sel])}")
+        else:
+            self.codec_lbl.configure(text="Bluetooth audio")
+
+    def codec_changed(self, _e=None):
+        i = self.codec.current()
+        if i >= 0 and self.codec_opts:
+            profile = self.codec_opts[i][0]
+            self.codec.state(["disabled"])
+            self.worker.submit("set_codec", profile)
 
     def on_raw(self, text):
         self.raw_out.configure(text=text)

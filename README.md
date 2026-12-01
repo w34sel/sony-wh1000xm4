@@ -96,6 +96,7 @@ python3 sonyctl_gui.py --connect    # connect automatically on start
 
 - **Battery** bar (green/amber/red) with charging state. It updates by itself when the headphones report a change.
 - **Sound control:** Noise canceling / Ambient sound / Off. The ambient level slider and "Focus on voice" are active in Ambient mode. Pressing the NC button on the headphones updates the window too.
+- **Bluetooth audio codec:** a dropdown shows the codec the system negotiated (SBC / AAC / LDAC / LC3 / aptX) and switching it picks the matching PipeWire/PulseAudio A2DP profile — the same lever as `sonyctl codec --set LDAC`. Note: multipoint blocks LDAC.
 - **Log tab:** live log, with *Detail* switching between normal and raw-byte view, plus Clear / Copy (to paste to me) / Open log (opens the log folder).
 - **Raw command tab:** send any payload and see the decoded reply.
 - MAC and channel fields: leave blank to auto-detect.
@@ -127,6 +128,7 @@ The window needs Tk. If it says Tk is missing: on Debian/Ubuntu run `sudo apt in
 | `doctor [--quick]` | Step-by-step diagnosis (`--quick` skips the live connection) |
 | `devices` | List paired devices, flag those with the Sony service |
 | `models` | Known models with protocol generation, Bluetooth version and codecs |
+| `codec` | Show the active Bluetooth audio codec (SBC/AAC/LDAC/LC3/aptX) and switch it with `--set` |
 | `find-channel` | Locate and cache the Sony RFCOMM control channel |
 | `battery` | Battery level and charging state |
 | `status` | Current noise canceling / ambient mode |

@@ -704,6 +704,127 @@ def auto_mac() -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------- A2DP codec selection
+#
+# The codec (SBC / AAC / LDAC / LC3 / aptX) is negotiated between the computer's
+# Bluetooth stack (BlueZ) and the headphones, and the active choice is steered by
+# the audio server: PipeWire or PulseAudio expose one "profile" per codec. sonyctl
+# reads and switches those profiles with pactl (preferred) or wpctl.
+
+CODEC_NAMES = (("aptx_hd", "aptX HD"), ("aptx_adp", "aptX Adaptive"), ("aptx_ll", "aptX Low Latency"),
+               ("aptx", "aptX"), ("lc3plus", "LC3plus"), ("lc3", "LC3"), ("ldac", "LDAC"),
+               ("aac", "AAC"), ("sbc_xq", "SBC XQ"), ("sbc", "SBC"), ("off", "Off"))
+
+
+def codec_from_profile(profile: str, desc: str = "") -> str:
+    """Human codec name for an audio-server profile id or description."""
+    haystack = (profile + " " + desc).replace("-", "_").lower()
+    for needle, name in CODEC_NAMES:
+        if needle in haystack:
+            return name
+    return desc or profile
+
+
+def parse_pactl_cards(text: str) -> list[tuple[str, str, list[tuple[str, str]]]]:
+    """Parse `pactl list cards`: (card_name, active_profile, [(profile, description)])
+    for Bluetooth audio cards that offer an A2DP profile."""
+    cards, card, active, avail, in_profiles = [], None, "", [], False
+
+    def flush():
+        if card and any("a2dp" in p for p, _ in avail):
+            cards.append((card, active, avail))
+
+    for line in text.splitlines():
+        s = line.strip()
+        if line.startswith("Card #"):
+            flush()
+            card, active, avail, in_profiles = None, "", [], False
+        elif card is None and s.startswith("Name:"):
+            card = s[6:].strip()
+        elif s == "Profiles:":
+            in_profiles = True
+        elif s.startswith("Active Profile:"):
+            active, in_profiles = s[15:].strip(), False
+        elif in_profiles:
+            m = re.match(r"\t\t(\S+):\s+(.*)", line)
+            if m:
+                avail.append((m.group(1), m.group(2).strip()))
+    flush()
+    return cards
+
+
+def parse_wpctl_devices(text: str) -> list[tuple[str, str, list[tuple[str, str]]]]:
+    """Parse `wpctl status -j`: (device_id, selected_profile_index, [(index, description)])."""
+    out = []
+    for dev in (json.loads(text).get("devices") or {}).values():
+        if "bluez" not in str(dev.get("api", "")).lower():
+            continue
+        profs = dev.get("profiles") or []
+        if not profs:
+            continue
+        sel = next((i for i, p in enumerate(profs) if p.get("selected") or p.get("saved")), "")
+        out.append((str(dev.get("id", "")), str(sel),
+                    [(str(i), str(p.get("description", ""))) for i, p in enumerate(profs)]))
+    return out
+
+
+def audio_profiles() -> tuple[str, str, str, list[tuple[str, str]]]:
+    """(tool, target, current_profile, [(profile, description)]) for the Bluetooth audio output."""
+    if shutil.which("pactl"):
+        rc, out = run(["pactl", "list", "cards"])
+        if rc == 0:
+            cards = parse_pactl_cards(out)
+            if cards:
+                card, active, avail = cards[0]
+                return "pactl", card, active, avail
+    if shutil.which("wpctl"):
+        rc, out = run(["wpctl", "status", "-j"])
+        if rc == 0:
+            try:
+                devs = parse_wpctl_devices(out)
+            except ValueError:
+                devs = []
+            if devs:
+                dev, sel, avail = devs[0]
+                return "wpctl", dev, sel, avail
+    return "", "", "", []
+
+
+def set_audio_codec(tool: str, target: str, profile: str) -> tuple[bool, str]:
+    cmd = (["pactl", "set-card-profile", target, profile] if tool == "pactl"
+           else ["wpctl", "set-profile", target, str(profile)])
+    rc, out = run(cmd)
+    detail = (out or "").strip().splitlines()
+    return rc == 0, (detail[0] if detail else f"exit code {rc}")
+
+
+def cmd_codec(args) -> int:
+    tool, target, current, opts = audio_profiles()
+    if not tool:
+        print("No Bluetooth audio output found. Connect the headphones as an audio device first,")
+        print("and make sure PipeWire (wpctl) or PulseAudio (pactl) is running.")
+        return EXIT_ENV
+    if args.set:
+        want = args.set.strip().lower()
+        match = next(((p, d) for p, d in opts if want in p.lower() or want in codec_from_profile(p, d).lower()), None)
+        if not match:
+            print(f"Unknown codec {args.set!r}. Available:")
+            for p, d in opts:
+                print(f"  {codec_from_profile(p, d):<14} {d}")
+            return EXIT_ERROR
+        ok, msg = set_audio_codec(tool, target, match[0])
+        print(f"{'Switched to' if ok else 'Could not switch to'} {codec_from_profile(*match)}: {msg}")
+        return EXIT_OK if ok else EXIT_ERROR
+    print(f"Bluetooth audio card: {target}")
+    for p, d in opts:
+        if p == current:
+            print(f"  ▶ {codec_from_profile(p, d):<14} {d}   (active)")
+        else:
+            print(f"    {codec_from_profile(p, d):<14} {d}")
+    print("\nSwitch with: sonyctl codec --set LDAC   (multipoint blocks LDAC)")
+    return EXIT_OK
+
+
 def load_cache() -> dict:
     """mac -> {"channel": int, "generation": str|None, "asm_subtype": int|None}.
     Older entries that stored just an int are upgraded on read."""
@@ -1223,6 +1344,29 @@ def cmd_selftest(args) -> int:
         print(f"[{'PASS' if cond else 'FAIL'}] {name}")
         failures += 0 if cond else 1
 
+    check("codec names", codec_from_profile("a2dp_sink_ldac") == "LDAC"
+          and codec_from_profile("bluez_output.aptx_hd") == "aptX HD"
+          and codec_from_profile("x", "Hands-Free (codec LC3)") == "LC3"
+          and codec_from_profile("headset_audio_pro", "Pro Audio") == "Pro Audio")
+    pactl_sample = (
+        "Card #34\n\tName: bluez_card.AA_BB_CC_DD_EE_FF\n\tDriver: module-bluez5-device.c\n"
+        "\tProfiles:\n\t\toff: Off\n\t\t\tinput:pro-audio=false\n"
+        "\t\ta2dp_sink_ldac: High Fidelity Playback (A2DP Sink, codec LDAC)\n"
+        "\t\ta2dp_sink: High Fidelity Playback (A2DP Sink, codec SBC)\n"
+        "\tActive Profile: a2dp_sink_ldac\n"
+        "Card #2\n\tName: alsa_card.pci-0000_00_1f_3\n\tProfiles:\n\t\taudio-stereo: Stereo\n"
+        "\tActive Profile: audio-stereo\n")
+    cards = parse_pactl_cards(pactl_sample)
+    check("pactl card parse", len(cards) == 1 and cards[0][0] == "bluez_card.AA_BB_CC_DD_EE_FF"
+          and cards[0][1] == "a2dp_sink_ldac" and len(cards[0][2]) == 3)
+    wpctl_sample = json.dumps({"devices": {"17": {"id": 17, "api": "Bluez5Device", "name": "WH-1000XM5",
+        "profiles": [{"description": "Off"}, {"description": "High Fidelity Playback (A2DP Sink, codec LDAC)",
+                      "selected": True}]},
+        "9": {"id": 9, "api": "alsa-card", "profiles": [{"description": "x"}]}}})
+    devs = parse_wpctl_devices(wpctl_sample)
+    check("wpctl device parse", len(devs) == 1 and devs[0] == ("17", "1",
+          [("0", "Off"), ("1", "High Fidelity Playback (A2DP Sink, codec LDAC)")]))
+
     def _raises(fn):
         try:
             fn()
@@ -1331,6 +1475,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("devices", help="list paired devices and flag Sony ones").set_defaults(func=cmd_devices)
     sub.add_parser("models", help="known models, protocol generations, Bluetooth versions and codecs"
                    ).set_defaults(func=cmd_models)
+    c = sub.add_parser("codec", help="show or switch the Bluetooth audio codec (SBC/AAC/LDAC/LC3/aptX)")
+    c.add_argument("--set", metavar="CODEC", help="switch to this codec, e.g. LDAC")
+    c.set_defaults(func=cmd_codec)
     sub.add_parser("services", help="list the headphones' services and channels (may need sudo)"
                    ).set_defaults(func=cmd_services)
     sub.add_parser("find-channel", help="locate and cache the Sony control channel").set_defaults(func=cmd_find_channel)
