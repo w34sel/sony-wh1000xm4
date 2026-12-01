@@ -22,6 +22,7 @@ Run `python3 sonyctl.py doctor` first.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import errno
 import json
 import logging
@@ -37,31 +38,59 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
-# defined at all and every connect() dies with AttributeError. The kernel does
-# not care: the constants are plain numbers, and for a socket family Python
-# does not know, connect() accepts the sockaddr as raw bytes.
+# defined at all and every connect() dies with AttributeError. Raw bytes are
+# no help either: CPython rejects every address family it has no sockaddr
+# converter for ("connect(): bad family"), so for such builds we pack the
+# sockaddr_rc in C ourselves and call libc connect() on the file descriptor.
 AF_BLUETOOTH = getattr(socket, "AF_BLUETOOTH", 31)
 BTPROTO_RFCOMM = getattr(socket, "BTPROTO_RFCOMM", 3)
 BT_NATIVE = hasattr(socket, "AF_BLUETOOTH")
-
-
-def _pack_rc(mac: str, channel: int) -> bytes:
-    """sockaddr_rc: u16 family (LE), 6-byte bdaddr (big-endian MAC reversed), u8 channel, pad."""
-    addr = bytes(int(b, 16) for b in reversed(mac.split(":")))
-    return bytes([AF_BLUETOOTH & 0xFF, AF_BLUETOOTH >> 8]) + addr + bytes([channel, 0])
 
 
 def rfcomm_socket() -> socket.socket:
     return socket.socket(AF_BLUETOOTH, socket.SOCK_STREAM, BTPROTO_RFCOMM)
 
 
-def rc_address(mac: str, channel: int):
-    """Address for connect(): native tuple if this Python knows Bluetooth,
-    raw sockaddr_rc bytes otherwise."""
-    return (mac, channel) if BT_NATIVE else _pack_rc(mac, channel)
+class _SockaddrRC(ctypes.Structure):
+    """struct sockaddr_rc: u16 family, 6-byte bdaddr (big-endian MAC reversed),
+    u8 channel, 1 pad byte."""
+    _fields_ = [("rc_family", ctypes.c_ushort),
+                ("rc_bdaddr", ctypes.c_ubyte * 6),
+                ("rc_channel", ctypes.c_ubyte),
+                ("rc_pad", ctypes.c_ubyte)]
+
+
+def _sockaddr_rc(mac: str, channel: int) -> _SockaddrRC:
+    sa = _SockaddrRC()
+    sa.rc_family = AF_BLUETOOTH
+    for i, part in enumerate(reversed(mac.split(":"))):
+        sa.rc_bdaddr[i] = int(part, 16)
+    sa.rc_channel = channel
+    return sa
+
+
+def bt_connect_raw(sock: socket.socket, mac: str, channel: int, timeout: float) -> None:
+    """connect() around Python's address translation: non-blocking libc call
+    plus select, then SO_ERROR as the real result (ETIMEDOUT on timeout)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    sa = _sockaddr_rc(mac, channel)
+    fd = sock.fileno()
+    sock.setblocking(False)
+    try:
+        if libc.connect(fd, ctypes.byref(sa), ctypes.sizeof(sa)) != 0:
+            err = ctypes.get_errno()
+            if err not in (errno.EINPROGRESS, errno.EALREADY):
+                raise OSError(err, os.strerror(err))
+            if not select.select([], [fd], [], timeout)[1]:
+                raise OSError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+            so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if so_err:
+                raise OSError(so_err, os.strerror(so_err))
+    finally:
+        sock.setblocking(True)
 
 
 # Vendor services the Headphones Connect app talks to.
@@ -516,13 +545,17 @@ class SonyLink:
         log.info("connecting to %s, RFCOMM channel %d", self.mac, self.channel)
         t0 = time.monotonic()
         s = rfcomm_socket()
-        s.settimeout(self.timeout)
         try:
-            s.connect(rc_address(self.mac, self.channel))
+            if BT_NATIVE:
+                s.settimeout(self.timeout)
+                s.connect((self.mac, self.channel))
+            else:
+                bt_connect_raw(s, self.mac, self.channel, self.timeout)
         except OSError as e:
             s.close()
             log.debug("connect failed after %.0f ms: %r", (time.monotonic() - t0) * 1000, e)
             raise LinkError(explain_oserror(e)) from e
+        s.settimeout(self.timeout)
         log.info("connected in %.0f ms", (time.monotonic() - t0) * 1000)
         self.sock = s
         self.settle()
@@ -1453,8 +1486,9 @@ def cmd_selftest(args) -> int:
         print(f"[{'PASS' if cond else 'FAIL'}] {name}")
         failures += 0 if cond else 1
 
-    check("rfcomm raw sockaddr", _pack_rc("80:E2:69:AA:BB:CC", 22) == b"\x1f\x00\xcc\xbb\xaa\x69\xe2\x80\x16\x00"
-          and (rc_address("80:E2:69:AA:BB:CC", 22) == ("80:E2:69:AA:BB:CC", 22)) == BT_NATIVE)
+    sa = _sockaddr_rc("80:E2:69:AA:BB:CC", 22)
+    check("rfcomm raw sockaddr", ctypes.sizeof(sa) == 10
+          and bytes(memoryview(sa)) == b"\x1f\x00\xcc\xbb\xaa\x69\xe2\x80\x16\x00")
     check("codec names", codec_from_profile("a2dp_sink_ldac") == "LDAC"
           and codec_from_profile("bluez_output.aptx_hd") == "aptX HD"
           and codec_from_profile("x", "Hands-Free (codec LC3)") == "LC3"
