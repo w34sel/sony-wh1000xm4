@@ -12,8 +12,8 @@ the release build is a single binary with no dependencies.
 
 - **Battery** with charging state — live updates, tray icon, low-battery alerts.
 - **Noise canceling / Ambient sound / Off** — synced both ways: the NC button on the headphones updates the window.
-- **Bluetooth codec selection** (SBC / AAC / LDAC / LC3) via PipeWire/PulseAudio — only codecs the detected model actually has are offered. Multipoint blocks LDAC on all three models.
-- **Tray icon** (StatusNotifierItem: KDE, XFCE, Cinnamon, LXQt, waybar; GNOME needs the AppIndicator extension).
+- **Bluetooth codec selection** (SBC / AAC / LDAC / LC3 / aptX) via PipeWire/PulseAudio — only codecs the detected model actually has are offered (see model table). Multipoint blocks LDAC.
+- **Tray icon** (StatusNotifierItem: KDE, XFCE, Cinnamon, LXQt, waybar; GNOME needs the AppIndicator extension). The menu shows a battery bar and the current mode, plus mode switching and connect/disconnect.
 - **CLI & diagnostics:** `doctor` walks every layer (rfkill → adapter → pairing → control channel → handshake) and prints PASS/WARN/FAIL; `listen`, `raw` and `decode` expose every byte for protocol work.
 - Works on any BlueZ system, including **SteamOS Desktop Mode**.
 
@@ -63,15 +63,23 @@ window, middle-click cycles modes, scroll changes the ambient level. Full descri
 
 ## Supported models
 
-| | WH-1000XM4 | WH-1000XM5 | WH-1000XM6 |
+| Model | Protocol | Codecs (this tool offers) | Status |
 |---|---|---|---|
-| Control protocol | **V1** | **V2** | **V2** |
-| Codecs (this tool) | SBC, AAC, LDAC | SBC, AAC, LDAC | SBC, AAC, LDAC, **LC3** |
-| LE Audio / Auracast | — | — | **yes** |
-| Battery (Sony claim) | 30 h NC / 38 h | 30 h NC / 40 h | 30 h NC / 40 h |
+| WH-1000XM6 | V2 | SBC AAC LDAC LC3 | V2 layouts partially community-verified |
+| WH-1000XM5 | V2 | SBC AAC LDAC | 〃 |
+| WH-1000XM4 | V1 | SBC AAC LDAC | battle-tested (the project's origin) |
+| WH-1000XM3 | V1 | SBC AAC aptX aptX HD LDAC | community-verified via SonyHeadphonesClient/Gadgetbridge; not yet run through NEX |
+| WH-1000XM2 | V1 | SBC AAC aptX aptX HD LDAC | Gadgetbridge-supported; untested here |
+| MDR-1000X (first gen) | V1 | SBC AAC aptX LDAC | control service reported flaky on this model — expect probing |
+| WF-1000XM6 / WF-1000XM5 | V2 | SBC AAC LDAC LC3 | earbuds: per-bud battery experimental |
+| WF-1000XM4 | V2 | SBC AAC LDAC | earbuds: per-bud battery experimental |
+| WF-1000XM3 | V1 | SBC AAC | no LDAC on this model (Sony spec sheet) |
+| ULT WEAR / WH-CH720N | V2 | SBC AAC | best-effort |
 
 NEX detects the protocol generation from the model name or the advertised service
-UUID and falls back to probing; `--protocol v1|v2` forces it.
+UUID and falls back to probing; `--protocol v1|v2` forces it. Earbuds report
+left/right/case separately — NEX shows a single level for now; if it looks off,
+a `-vv` log in an issue helps.
 
 ## Development
 

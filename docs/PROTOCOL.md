@@ -26,6 +26,15 @@ come from community XM5-era work and are the most likely to need a tweak on the 
 `listen` (print everything the headphones send) and `raw` (send any payload) exist for
 that: run them with `-vv`, and open an issue with the log if a command is ignored.
 
+## Family coverage
+
+The same protocol family spans the whole 1000X line: V1 on MDR-1000X/XM2/XM3/WF-1000XM3,
+V2 on XM5/XM6 and WF-1000XM4/XM5/XM6 (community matrix: Gadgetbridge, mos9527's
+SonyHeadphonesClient fork, sony-device-center). Two known rough edges: the original
+**MDR-1000X** exposes the V1 service but reports call it flaky (expect probing), and
+**earbuds report left/right/case as separate batteries** — NEX currently surfaces a
+single level; `-vv` logs of the real replies are welcome to implement per-bud display.
+
 ## Codec selection is a different layer
 
 The Bluetooth codec (SBC/AAC/LDAC/LC3) is *not* part of the Sony channel — NEX switches

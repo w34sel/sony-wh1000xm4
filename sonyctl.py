@@ -73,7 +73,7 @@ GENERATIONS = {
     GEN_V2: Generation(GEN_V2, SONY_V2_UUID, 0x22, 0x23, None, (0x17, 0x19), False),
 }
 
-# Known over-ear models and their protocol generation + official specs.
+# Known models: protocol generation + official specs (Sony spec pages).
 # 'asm_subtype' is the first AmbientSoundControl subtype to try; None = probe.
 MODELS = {
     "wh-1000xm6": {
@@ -96,6 +96,57 @@ MODELS = {
         "bluetooth": "5.0", "codecs": "SBC, AAC, LDAC",
         "profiles": "A2DP AVRCP HFP HSP",
         "battery": "30 h NC on / 38 h NC off (Sony claim)",
+    },
+    "wh-1000xm3": {
+        "names": ("WH-1000XM3",),
+        "generation": GEN_V1, "asm_subtype": None,
+        "bluetooth": "4.2", "codecs": "SBC, AAC, aptX, aptX HD, LDAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "32 h NC on / 38 h NC off (Sony claim)",
+    },
+    "wh-1000xm2": {
+        "names": ("WH-1000XM2",),
+        "generation": GEN_V1, "asm_subtype": None,
+        "bluetooth": "4.1", "codecs": "SBC, AAC, aptX, aptX HD, LDAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "28 h NC on (Sony claim)",
+    },
+    "mdr-1000x": {
+        # First-generation 1000X (2016). Community reports (sony-device-center #12)
+        # that the V1 control service is flaky on this model — expect probing.
+        "names": ("MDR-1000X",),
+        "generation": GEN_V1, "asm_subtype": None,
+        "bluetooth": "4.1", "codecs": "SBC, AAC, aptX, LDAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "20 h NC/ambient on (Sony claim)",
+    },
+    "wf-1000xm6": {
+        "names": ("WF-1000XM6",),
+        "generation": GEN_V2, "asm_subtype": None,
+        "bluetooth": "5.3", "codecs": "SBC, AAC, LDAC, LC3 (LE Audio)",
+        "profiles": "A2DP AVRCP HFP HSP + LE Audio (TMAP/CSIP/MCP/VCP/CCP)",
+        "battery": "per-bud + case reporting",
+    },
+    "wf-1000xm5": {
+        "names": ("WF-1000XM5",),
+        "generation": GEN_V2, "asm_subtype": None,
+        "bluetooth": "5.3", "codecs": "SBC, AAC, LDAC, LC3 (LE Audio)",
+        "profiles": "A2DP AVRCP HFP HSP + LE Audio (TMAP/CSIP/MCP/VCP/CCP)",
+        "battery": "8 h NC on + case (Sony claim), per-bud reporting",
+    },
+    "wf-1000xm4": {
+        "names": ("WF-1000XM4",),
+        "generation": GEN_V2, "asm_subtype": None,
+        "bluetooth": "5.2", "codecs": "SBC, AAC, LDAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "8 h NC on + case (Sony claim), per-bud reporting",
+    },
+    "wf-1000xm3": {
+        "names": ("WF-1000XM3",),
+        "generation": GEN_V1, "asm_subtype": None,
+        "bluetooth": "5.0", "codecs": "SBC, AAC",
+        "profiles": "A2DP AVRCP HFP HSP",
+        "battery": "6 h NC on + case (Sony claim), per-bud reporting",
     },
     "wh-ult900n": {
         "names": ("ULT WEAR", "WH-ULT900N"),
@@ -1387,6 +1438,11 @@ def cmd_selftest(args) -> int:
           and codec_supported_by("wh-1000xm6", "LC3")
           and codec_supported_by("wh-1000xm4", "LDAC")
           and not codec_supported_by("wh-1000xm6", "aptX")
+          and codec_supported_by("wh-1000xm3", "aptX")
+          and not codec_supported_by("wh-1000xm4", "aptX")
+          and not codec_supported_by("wf-1000xm3", "LDAC")
+          and codec_supported_by("wf-1000xm5", "LC3")
+          and not codec_supported_by("wf-1000xm4", "LC3")
           and codec_supported_by("wh-1000xm5", "Off") and codec_supported_by(None, "LC3"))
     check("demo codecs follow the model table",
           [c for c, _ in demo_codecs_for_model("wh-1000xm5")] == ["sbc", "aac", "ldac"]
@@ -1443,7 +1499,13 @@ def cmd_selftest(args) -> int:
     check("model detection: XM5 -> v2, XM4 -> v1, XM6 -> v2",
           generation_for_model(detect_model("WH-1000XM5")).key == GEN_V2
           and generation_for_model(detect_model("WH-1000XM4")).key == GEN_V1
-          and generation_for_model(detect_model("LE_WH-1000XM6")).key == GEN_V2)
+          and generation_for_model(detect_model("LE_WH-1000XM6")).key == GEN_V2
+          and generation_for_model(detect_model("WF-1000XM5")).key == GEN_V2
+          and generation_for_model(detect_model("WF-1000XM6")).key == GEN_V2
+          and generation_for_model(detect_model("WF-1000XM4")).key == GEN_V2
+          and generation_for_model(detect_model("WH-1000XM2")).key == GEN_V1
+          and generation_for_model(detect_model("MDR-1000X")).key == GEN_V1
+          and not codec_supported_by("mdr-1000x", "aptX HD"))
     v2_batt = parse_battery(bytes([0x23, 0x00, 60, 0x01]))
     check("V2 battery reply is decoded",
           v2_batt is not None and v2_batt["level"] == 60 and v2_batt["charging"]

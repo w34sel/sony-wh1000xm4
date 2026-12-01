@@ -319,7 +319,19 @@ class Tray:
                 p[k.replace("_", "-")] = v
             return p
         sep = {"type": ("s", "separator"), "visible": ("b", True)}
-        items = [(1, item(f"{title}: {desc}", enabled=False)), (2, sep)]
+
+        def batt_bar(level):
+            if level is None:
+                return "Battery  —"
+            filled = max(0, min(10, round(level / 10)))
+            bar = "▮" * filled + "▯" * (10 - filled)
+            return f"Battery  {bar}  {level}%" + (" (charging)" if s["charging"] else "")
+
+        items = [(1, item(title, enabled=False)),
+                 (40, item(batt_bar(s["battery"]), enabled=False)),
+                 (41, item(f"Mode: " + {"nc": "Noise canceling", "ambient": "Ambient sound",
+                                         "off": "Off"}.get(s["mode"], "unknown"), enabled=False)),
+                 (2, sep)]
         for iid, (key, label) in zip(MODE_ITEMS, [("nc", "Noise canceling"), ("ambient", "Ambient sound"),
                                                    ("off", "Noise canceling off")]):
             items.append((iid, item(label, enabled=on, toggle_type=("s", "radio"),
