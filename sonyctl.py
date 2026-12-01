@@ -38,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
 # defined at all and every connect() dies with AttributeError. Raw bytes are

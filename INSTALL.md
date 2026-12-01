@@ -20,6 +20,16 @@ This copies the binary to `~/.local/bin/nex`, keeps a `sonyctl` symlink for scri
 older versions, and adds **NEX XM Control Center** to the app menu. The first start takes
 a second or two while the bundled files unpack.
 
+## Uninstall
+
+```bash
+./install.sh --uninstall          # removes binary, symlink, menu entry and autostart
+./install.sh --uninstall --purge  # ... and also deletes settings, saved channels and logs
+```
+
+Settings (`~/.config/sonyctl`) and state/logs (`~/.local/state/sonyctl`) are kept unless
+you add `--purge`, so a reinstall finds everything as it was.
+
 ## From source
 
 ```bash
