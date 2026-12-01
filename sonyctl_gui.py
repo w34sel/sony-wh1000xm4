@@ -411,6 +411,46 @@ class Worker(threading.Thread):
         except Exception as e:  # codec row is best-effort, never break the refresh
             log.debug("codec query: %s", e)
 
+    def do_bt(self, action: str, arg=""):
+        """Bluetooth management: adapter on/off, scan, pair/unpair, audio profile."""
+        if self.demo:
+            self.post("status", text=f"demo: bluetooth {action}")
+            self.post("bt_state", powered=True)
+            return
+        if action == "power":
+            self.post("status", text=f"Turning the Bluetooth adapter {'on' if arg else 'off'}…")
+            log.info("%s", sc.bt_power(bool(arg)))
+        elif action == "audio_on":
+            mac = arg or sc.auto_mac()
+            if not mac:
+                raise sc.LinkError("no target — type a MAC on the Device tab first")
+            self.post("status", text=f"Connecting the audio profile of {mac}…")
+            log.info("%s", sc.bt_audio(True, mac))
+        elif action == "audio_off":
+            mac = arg or sc.auto_mac()
+            if not mac:
+                raise sc.LinkError("no target — type a MAC on the Device tab first")
+            self.post("status", text=f"Disconnecting the audio profile of {mac}…")
+            log.info("%s", sc.bt_audio(False, mac))
+        elif action == "pair":
+            if not arg:
+                raise sc.LinkError("pair: type the MAC first (use Scan to find it)")
+            self.post("status", text=f"Pairing {arg} — put the device in pairing mode…")
+            log.info("%s", sc.bt_pair(arg))
+        elif action == "unpair":
+            mac = arg or sc.auto_mac()
+            if not mac:
+                raise sc.LinkError("unpair: type a MAC first")
+            log.info("%s", sc.bt_unpair(mac))
+        elif action == "scan":
+            self.post("status", text="Scanning for Bluetooth devices (12 s)…")
+            found = sc.bt_scan()
+            for mac, name in found:
+                log.info("found: %s  %s", mac, name)
+            self.post("status", text=f"Scan finished: {len(found)} device(s), see the log tab")
+            return
+        self.post("bt_state", powered=sc.adapter_powered())
+
     # -- Bluetooth audio codec (host side: PipeWire / PulseAudio profiles)
     def do_codecs(self):
         if self.demo:
@@ -610,8 +650,32 @@ class App:
         self.conn_hint = ttk.Label(conn, text="detecting…", style="Muted.TLabel")
         self.conn_hint.pack(side="left", padx=8)
         self.refresh_btn = ttk.Button(devtab, text="Refresh", style="Ghost.TButton",
-                                      command=lambda: (self.worker.submit("refresh"), self.worker.submit("codecs")))
+                                      command=lambda: (self.worker.submit("refresh"), self.worker.submit("codecs"),
+                                                       self.worker.submit("bt", "state")))
         self.refresh_btn.pack(anchor="w", pady=(14, 0))
+
+        # Bluetooth management: adapter power, discovery, pairing, audio profile
+        ttk.Separator(devtab, orient="horizontal").pack(fill="x", pady=(16, 0))
+        btrow = ttk.Frame(devtab, style="Bg.TFrame")
+        btrow.pack(fill="x", pady=(12, 0))
+        ttk.Label(btrow, text="Bluetooth adapter", style="Muted.TLabel").pack(side="left")
+        self.bt_state_lbl = ttk.Label(btrow, text="unknown", style="Muted.TLabel")
+        self.bt_state_lbl.pack(side="left", padx=(8, 0))
+        for txt, on_ in (("Off", False), ("On", True)):
+            ttk.Button(btrow, text=txt, style="Small.TButton",
+                       command=lambda o=on_: self.worker.submit("bt", "power", o)).pack(side="right", padx=(4, 0))
+        devrow = ttk.Frame(devtab, style="Bg.TFrame")
+        devrow.pack(fill="x", pady=(10, 0))
+        for txt, act in (("Pair", "pair"), ("Unpair", "unpair"),
+                         ("Audio connect", "audio_on"), ("Audio disconnect", "audio_off")):
+            ttk.Button(devrow, text=txt, style="Small.TButton",
+                       command=lambda a=act: self.worker.submit("bt", a, self.mac.get().strip())
+                       ).pack(side="left", padx=(0, 4))
+        ttk.Button(devrow, text="Scan", style="Small.TButton",
+                   command=lambda: self.worker.submit("bt", "scan")).pack(side="left")
+        ttk.Label(devtab, text="Pair/Unpair use the MAC above; Audio connect/disconnect toggle the "
+                               "headphones' audio link (leave it connected for NEX to work).",
+                  style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
 
         self._build_settings(settab)
 
@@ -1079,6 +1143,11 @@ class App:
         self.connect_btn.state(["!disabled"])
         self.push_tray_state()
 
+    def on_bt_state(self, powered):
+        self.bt_state_lbl.configure(
+            text="on" if powered else "off — nothing is reachable" if powered is False else "unknown",
+            foreground=OK if powered else BAD if powered is False else MUTED)
+
     def on_error(self, msg):
         if not self.connected:
             self.on_disconnected()
@@ -1186,6 +1255,7 @@ def main():
         # if no tray shows up (e.g. the panel isn't running), don't stay invisible
         root.after(10000, app.ensure_visible_without_tray)
     worker.submit("detect")
+    worker.submit("bt", "state")
     if args.connect or args.demo:
         root.after(300, lambda: app.start_connect(auto=False))
     elif settings["auto_connect"]:

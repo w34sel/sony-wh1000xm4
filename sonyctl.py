@@ -38,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.2.2"
+VERSION = "2.3.0"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
 # defined at all and every connect() dies with AttributeError. Raw bytes are
@@ -799,6 +799,64 @@ def device_info(mac: str) -> dict:
     return info
 
 
+def _parse_powered(out: str) -> bool | None:
+    m = re.search(r"Powered:\s*(yes|no)", out, re.I)
+    return m.group(1) == "yes" if m else None
+
+
+def adapter_powered() -> bool | None:
+    """Is the local Bluetooth adapter on? None when bluetoothctl is missing or silent."""
+    return _parse_powered(run(["bluetoothctl", "show"])[1])
+
+
+def _bt_fail(out: str, fallback: str) -> LinkError:
+    lines = [l.strip() for l in out.splitlines() if "Failed" in l or "Not Available" in l or "Invalid" in l]
+    return LinkError(lines[-1] if lines else (out.strip().splitlines()[-1] if out.strip() else fallback))
+
+
+def bt_power(on: bool) -> str:
+    rc, out = run(["bluetoothctl", "power", "on" if on else "off"], timeout=15)
+    if "Failed" in out or _parse_powered(run(["bluetoothctl", "show"])[1]) is not on:
+        raise _bt_fail(out, "adapter stayed " + ("off" if on else "on"))
+    return f"Bluetooth adapter turned {'on' if on else 'off'}"
+
+
+def bt_audio(on: bool, mac: str) -> str:
+    rc, out = run(["bluetoothctl", "connect" if on else "disconnect", mac], timeout=30)
+    if "Failed" in out or "Not Available" in out:
+        raise _bt_fail(out, f"could not {'connect' if on else 'disconnect'} audio for {mac}")
+    return f"audio profile {'connected' if on else 'disconnected'}: {mac}"
+
+
+def bt_pair(mac: str, seconds: int = 30) -> str:
+    rc, out = run(["bluetoothctl", "--timeout", str(seconds), "pair", mac], timeout=seconds + 15)
+    if "Successfully paired" not in out:
+        raise _bt_fail(out, f"pairing with {mac} failed (is the device in pairing mode?)")
+    run(["bluetoothctl", "trust", mac])
+    return f"paired with {mac}"
+
+
+def bt_unpair(mac: str) -> str:
+    rc, out = run(["bluetoothctl", "remove", mac], timeout=15)
+    if "Failed" in out:
+        raise _bt_fail(out, f"could not remove {mac}")
+    return f"removed {mac} (unpaired)"
+
+
+def bt_scan(seconds: int = 12) -> list[tuple[str, str]]:
+    """Bluetooth discovery for `seconds`; returns (mac, name) of everything seen."""
+    try:
+        p = subprocess.run(["bluetoothctl", "--timeout", str(seconds), "scan", "on"],
+                           capture_output=True, text=True, input="", timeout=seconds + 5)
+        out = p.stdout
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+    seen: dict[str, str] = {}
+    for m in re.finditer(r"Device\s+(" + MAC_RE.pattern + r")\s*(.*)", out or "", re.I):
+        seen[m.group(1).upper()] = m.group(2).strip() or seen.get(m.group(1).upper(), "")
+    return sorted(seen.items())
+
+
 def auto_mac() -> str | None:
     devs = paired_devices()
     log.debug("paired devices: %s", devs)
@@ -1414,6 +1472,44 @@ def cmd_anc(args, link) -> int:
     return EXIT_OK
 
 
+def cmd_bluetooth(args) -> int:
+    action = args.action
+    if action == "status":
+        pw = adapter_powered()
+        print(f"adapter: {'on' if pw else 'off' if pw is False else 'unknown (bluetoothctl not answering)'}")
+        for mac, name in paired_devices():
+            info = device_info(mac)
+            mark = " [Sony]" if info.get("sony_service") else ""
+            conn = "connected" if info.get("Connected") == "yes" else "paired"
+            print(f"  {mac}  {name}  ({conn}){mark}")
+        return 0
+    if action == "on":
+        print(bt_power(True))
+    elif action == "off":
+        print(bt_power(False))
+    elif action == "scan":
+        found = bt_scan()
+        if not found:
+            print("no devices found")
+        for mac, name in found:
+            print(f"  {mac}  {name}")
+    elif action in ("connect", "disconnect"):
+        mac = (args.mac or "").upper() or auto_mac()
+        if not mac:
+            raise LinkError("no target: pass a MAC or pair headphones first")
+        print(bt_audio(action == "connect", mac))
+    elif action == "pair":
+        if not args.mac:
+            raise LinkError("pair needs a MAC: run `bluetooth scan` first")
+        print(bt_pair(args.mac.upper()))
+    elif action == "unpair":
+        mac = (args.mac or "").upper() or auto_mac()
+        if not mac:
+            raise LinkError("no target: pass a MAC")
+        print(bt_unpair(mac))
+    return 0
+
+
 def cmd_models(args) -> int:
     print(f"{'model':<12} {'protocol':<9} {'BT':<5} codecs / profiles")
     for key, spec in MODELS.items():
@@ -1489,6 +1585,9 @@ def cmd_selftest(args) -> int:
     sa = _sockaddr_rc("80:E2:69:AA:BB:CC", 22)
     check("rfcomm raw sockaddr", ctypes.sizeof(sa) == 10
           and bytes(memoryview(sa)) == b"\x1f\x00\xcc\xbb\xaa\x69\xe2\x80\x16\x00")
+    check("bluetoothctl parsers", _parse_powered("Controller AA\nPowered: yes") is True
+          and _parse_powered("Powered: no") is False and _parse_powered("nothing") is None
+          and bt_scan.__defaults__ == (12,))
     check("codec names", codec_from_profile("a2dp_sink_ldac") == "LDAC"
           and codec_from_profile("bluez_output.aptx_hd") == "aptX HD"
           and codec_from_profile("x", "Hands-Free (codec LC3)") == "LC3"
@@ -1636,6 +1735,11 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("doctor", help="check Bluetooth setup and connectivity step by step")
     d.add_argument("--quick", action="store_true", help="skip the live connection test")
     d.set_defaults(func=cmd_doctor)
+    btp = sub.add_parser("bluetooth", help="control the adapter: status|on|off|scan|pair|unpair|connect|disconnect")
+    btp.add_argument("action", choices=["status", "on", "off", "scan", "pair", "unpair", "connect", "disconnect"],
+                   nargs="?", default="status")
+    btp.add_argument("mac", nargs="?", default=None, help="target device (default: the paired headphones)")
+    btp.set_defaults(func=cmd_bluetooth)
     sub.add_parser("devices", help="list paired devices and flag Sony ones").set_defaults(func=cmd_devices)
     sub.add_parser("models", help="known models, protocol generations, Bluetooth versions and codecs"
                    ).set_defaults(func=cmd_models)
@@ -1680,7 +1784,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    p = build_parser()
+    args = p.parse_args(argv)
+    if getattr(args, "func", None) is None:
+        p.print_help()
+        return 0
     if args.no_log_file:
         args.log_file = None
     setup_logging(args.verbose, args.log_file)

@@ -47,6 +47,7 @@ Details in [INSTALL.md](INSTALL.md).
 | `nex status` / `firmware` | Current mode / firmware version |
 | `nex listen` / `raw "10 00"` / `decode "…"` | Watch or send raw frames |
 | `nex logs [-n 150]` | Show the debug log |
+| `nex bluetooth [status\|on\|off\|scan\|pair <MAC>\|unpair\|connect\|disconnect]` | Manage the Bluetooth adapter, pairing and the audio link |
 | `nex selftest` | Offline tests of the protocol code |
 
 Global options: `--mac`, `--channel`, `--protocol auto|v1|v2`, `--timeout`, `-v`/`-vv`, `--no-log-file`.
