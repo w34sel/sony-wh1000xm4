@@ -215,6 +215,8 @@ class Worker(threading.Thread):
         self.cmds: queue.Queue = queue.Queue()
         self.link = None
         self.demo_codec = "LDAC"
+        self.demo_vol = 65
+        self.demo_stc = False
         self.codec_target = ("", "")
         # auto-reconnect: keep trying while the user wants a connection
         self.want_connected = False
@@ -410,6 +412,14 @@ class Worker(threading.Thread):
             self.do_codecs()
         except Exception as e:  # codec row is best-effort, never break the refresh
             log.debug("codec query: %s", e)
+        try:
+            self.do_volume()
+        except Exception as e:
+            log.debug("volume query: %s", e)
+        try:
+            self.do_stc()
+        except Exception as e:
+            log.debug("speak-to-chat query: %s", e)
 
     def do_bt(self, action: str, arg=""):
         """Bluetooth management: adapter on/off, scan, pair/unpair, audio profile."""
@@ -450,6 +460,45 @@ class Worker(threading.Thread):
             self.post("status", text=f"Scan finished: {len(found)} device(s), see the log tab")
             return
         self.post("bt_state", powered=sc.adapter_powered())
+
+    # -- Output volume (PipeWire/PulseAudio) and speak-to-chat
+    def do_volume(self):
+        if self.demo:
+            self.post("volume", pct=self.demo_vol, muted=False)
+            return
+        cur = sc.audio_volume(sc.auto_mac())
+        if cur is not None:
+            self.post("volume", pct=cur[0], muted=cur[1])
+
+    def do_set_volume(self, pct):
+        if self.demo:
+            self.demo_vol = int(pct)
+            self.post("volume", pct=int(pct), muted=False)
+            return
+        log.info("%s", sc.audio_volume_set(int(pct), sc.auto_mac()))
+
+    def do_stc(self):
+        if self.demo:
+            self.post("stc", on=self.demo_stc, known=True)
+            return
+        if not self.link:
+            return
+        st = sc.stc_state(self.link)
+        if st is not None:
+            self.post("stc", on=st, known=True)
+
+    def do_set_stc(self, on):
+        if self.demo:
+            self.demo_stc = bool(on)
+            self.post("stc", on=self.demo_stc, known=True)
+            return
+        if not self.link:
+            raise sc.LinkError("connect first")
+        res = sc.stc_set(self.link, bool(on))
+        if res is None:
+            self.post("stc", on=None, known=False)
+            raise sc.LinkError("the headphones did not confirm — this model may not support speak-to-chat")
+        self.post("stc", on=res, known=True)
 
     # -- Bluetooth audio codec (host side: PipeWire / PulseAudio profiles)
     def do_codecs(self):
@@ -618,6 +667,25 @@ class App:
         self.codec.bind("<<ComboboxSelected>>", self.codec_changed)
         self.codec_opts: list[tuple[str, str]] = []
 
+        # Output volume of the headphones (the system's A2DP sink volume)
+        vrow = ttk.Frame(sound_card, style="Card.TFrame")
+        vrow.pack(fill="x", pady=(14, 0))
+        ttk.Label(vrow, text="Volume", style="Card.TLabel").pack(side="left")
+        self.vol_val = ttk.Label(vrow, text="—", style="Card.TLabel", width=6, anchor="e")
+        self.vol_val.pack(side="right")
+        self.vol = tk.IntVar(value=65)
+        self._voljob = None
+        self.vol_scale = ttk.Scale(sound_card, from_=0, to=130, variable=self.vol,
+                                   command=self.volume_moved, style="Card.Horizontal.TScale")
+        self.vol_scale.pack(fill="x", pady=(8, 0))
+
+        # Speak-to-chat (headset feature: pauses music when you start speaking)
+        self.stc = tk.BooleanVar(value=False)
+        self.stc_chk = ttk.Checkbutton(sound_card, text="Speak-to-chat (pause when you speak)",
+                                       variable=self.stc, style="Card.TCheckbutton",
+                                       command=self.stc_toggled)
+        self.stc_chk.pack(anchor="w", pady=(12, 0))
+
         # details: everything advanced (device, settings, log, raw) hidden by default
         self.details_btn = ttk.Button(outer, text="Details", style="Ghost.TButton", command=self.toggle_details)
         self.details_btn.pack(anchor="w", pady=(16, 0))
@@ -651,6 +719,7 @@ class App:
         self.conn_hint.pack(side="left", padx=8)
         self.refresh_btn = ttk.Button(devtab, text="Refresh", style="Ghost.TButton",
                                       command=lambda: (self.worker.submit("refresh"), self.worker.submit("codecs"),
+                                                       self.worker.submit("volume"), self.worker.submit("stc"),
                                                        self.worker.submit("bt", "state")))
         self.refresh_btn.pack(anchor="w", pady=(14, 0))
 
@@ -1040,6 +1109,20 @@ class App:
             self.root.after_cancel(self.level_job)
         self.level_job = self.root.after(350, self.apply_asm)  # debounce slider drags
 
+    def volume_moved(self, _value):
+        pct = int(float(self.vol.get()))
+        self.vol_val.configure(text=f"{pct}%")
+        if self.suppress:
+            return
+        if self._voljob:
+            self.root.after_cancel(self._voljob)
+        self._voljob = self.root.after(350, lambda: self.worker.submit("set_volume", pct))
+
+    def stc_toggled(self):
+        if self.suppress:
+            return
+        self.worker.submit("set_stc", self.stc.get())
+
     def apply_asm(self):
         self.level_job = None
         if self.suppress or not self.connected:
@@ -1142,6 +1225,19 @@ class App:
         self.connect_btn.configure(text="Stop")
         self.connect_btn.state(["!disabled"])
         self.push_tray_state()
+
+    def on_volume(self, pct, muted):
+        self.suppress = True
+        self.vol.set(int(pct))
+        self.vol_val.configure(text=f"{int(pct)}%" + (" · muted" if muted else ""))
+        self.root.after(50, lambda: setattr(self, "suppress", False))
+
+    def on_stc(self, on, known=True):
+        self.suppress = True
+        if on is not None:
+            self.stc.set(bool(on))
+        self.stc_chk.state(["!disabled"] if known else ["disabled"])
+        self.root.after(50, lambda: setattr(self, "suppress", False))
 
     def on_bt_state(self, powered):
         self.bt_state_lbl.configure(
@@ -1256,6 +1352,7 @@ def main():
         root.after(10000, app.ensure_visible_without_tray)
     worker.submit("detect")
     worker.submit("bt", "state")
+    worker.submit("volume")
     if args.connect or args.demo:
         root.after(300, lambda: app.start_connect(auto=False))
     elif settings["auto_connect"]:

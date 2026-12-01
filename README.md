@@ -47,6 +47,8 @@ Details in [INSTALL.md](INSTALL.md).
 | `nex status` / `firmware` | Current mode / firmware version |
 | `nex listen` / `raw "10 00"` / `decode "…"` | Watch or send raw frames |
 | `nex logs [-n 150]` | Show the debug log |
+| `nex stc [status\|on\|off]` | Read or toggle speak-to-chat |
+| `nex volume [0-130]` | Show/set the headphones output volume (PipeWire/PulseAudio) |
 | `nex bluetooth [status\|on\|off\|scan\|pair <MAC>\|unpair\|connect\|disconnect]` | Manage the Bluetooth adapter, pairing and the audio link |
 | `nex selftest` | Offline tests of the protocol code |
 

@@ -38,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
 # defined at all and every connect() dies with AttributeError. Raw bytes are
@@ -998,6 +998,140 @@ def detect_audio_model(tool: str, target: str) -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------- Speak-to-chat
+# Reverse-engineered by the community and confirmed by packet captures
+# (Gadgetbridge #3075, sony-headphones-control #10): the phone sends
+#   F8 05 01 <0|1>                set enabled/disabled
+# the headset answers (and reports state after a plain F8 05 read) with
+#   F9 05 01 <state>   plus unrelated F9 05 00 / 02 notifications we ignore.
+
+SPEAK_TO_CHAT_MODELS = frozenset(
+    m for m in MODELS if m in ("wh-1000xm4", "wh-1000xm5", "wh-1000xm6",
+                               "wf-1000xm4", "wf-1000xm5"))
+
+
+def _parse_stc(payload: bytes):
+    """Pick the enabled flag out of an F9 05 01 <state> notification."""
+    if len(payload) >= 4 and payload[0] == 0xF9 and payload[1] == 0x05 and payload[2] == 0x01:
+        return payload[3] == 1
+    return None
+
+
+def stc_state(link: "SonyLink"):
+    """Ask the headphones whether speak-to-chat is currently enabled."""
+    for _ in range(3):  # the headset may first push the unrelated 00/02 notifications
+        try:
+            parsed = _parse_stc(link.request(bytes([0xF8, 0x05]), expect=0xF9))
+        except LinkTimeout:
+            break
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def stc_set(link: "SonyLink", on: bool):
+    """Enable or disable speak-to-chat and confirm via the F9 notification."""
+    for _ in range(3):
+        try:
+            parsed = _parse_stc(link.request(bytes([0xF8, 0x05, 0x01, 1 if on else 0]), expect=0xF9))
+        except LinkTimeout:
+            break
+        if parsed is not None:
+            return parsed
+    return None
+
+
+# --------------------------------------------------------------------------- Output volume
+# The headphones' absolute volume is a system knob, not a Sony-proprietary one:
+# PipeWire (wpctl) — with PulseAudio (pactl) as fallback — drives the A2DP sink.
+
+def _mac_underscores(mac: str | None) -> str:
+    return (mac or "").lower().replace(":", "_").replace("-", "_")
+
+
+def _sh(cmd: list[str], timeout: int = 25):
+    """Run a helper tool (wpctl/pactl) and return (stdout, stderr)."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.stdout, p.stderr
+    except FileNotFoundError:
+        return "", cmd[0] + ": not installed"
+    except Exception as e:
+        return "", str(e)
+
+
+def _pick_bluez_sink(devices: list, mac: str | None):
+    """From wpctl status -j device list, pick the headphones' A2DP sink."""
+    want = _mac_underscores(mac)
+    for d in devices:
+        name = str(d.get("name", "")).lower()
+        if name.startswith("bluez_output") and (not want or want in name):
+            return d
+    return None
+
+
+def _vol_pct(dev):
+    """Average channel volume of a wpctl device object as an integer percent."""
+    if not dev:
+        return None
+    channels = ((dev.get("volume") or {}).get("channels")) or {}
+    vals = [v for v in channels.values() if isinstance(v, (int, float))]
+    if not vals:
+        return None
+    return round(sum(vals) / len(vals) * 100)
+
+
+def _vol_muted(dev):
+    if not dev:
+        return None
+    m = dev.get("mute")
+    if isinstance(m, dict):
+        m = m.get("value")
+    return bool(m) if m is not None else None
+
+
+def audio_volume(mac: str | None = None):
+    """Current output volume of the headphones' sink as (percent, muted) or None."""
+    out, err = _sh(["wpctl", "status", "-j"])
+    if out:
+        try:
+            import json
+            devices = json.loads(out).get("audio", {}).get("devices", [])
+        except Exception:
+            devices = []
+        dev = _pick_bluez_sink(devices, mac)
+        if dev is None and not mac:
+            dev = _pick_bluez_sink(devices, None) or next(
+                (d for d in devices if str(d.get("name", "")).lower().startswith("bluez_output")), None)
+        pct = _vol_pct(dev)
+        if pct is not None:
+            return pct, _vol_muted(dev)
+    out, _ = _sh(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
+    m = re.search(r"Current volume:.*?(\d+)\s*%", out or "")
+    return (int(m.group(1)), None) if m else None
+
+
+def audio_volume_set(percent: int, mac: str | None = None) -> str:
+    """Set the output volume of the headphones' sink (0-130, >100 = boost)."""
+    percent = max(0, min(130, int(percent)))
+    out, _ = _sh(["wpctl", "status", "-j"])
+    dev = None
+    if out:
+        try:
+            import json
+            dev = _pick_bluez_sink(json.loads(out).get("audio", {}).get("devices", []), mac)
+        except Exception:
+            dev = None
+    if dev is not None:
+        _, err = _sh(["wpctl", "set-volume", str(dev.get("id")), f"{percent}%"])
+        if not err:
+            return f"output volume set to {percent}%"
+    _, err = _sh(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"])
+    if err:
+        raise LinkError(f"could not set volume: {err.splitlines()[0] if err else 'no PipeWire/PulseAudio found'}")
+    return f"output volume set to {percent}% (default sink)"
+
+
 def cmd_codec(args) -> int:
     tool, target, current, opts = audio_profiles()
     if not tool:
@@ -1510,6 +1644,35 @@ def cmd_bluetooth(args) -> int:
     return 0
 
 
+@with_link
+def cmd_stc(args, link) -> int:
+    """Read or toggle speak-to-chat."""
+    if args.action == "status":
+        on = stc_state(link)
+    else:
+        on = stc_set(link, args.action == "on")
+    if on is None:
+        print("no answer — does this model support speak-to-chat? (XM4/XM5/XM6, WF-1000XM4/XM5)")
+        return EXIT_ERROR
+    print("speak-to-chat: " + ("on" if on else "off"))
+    return EXIT_OK
+
+
+def cmd_volume(args) -> int:
+    """Show or set the system output volume of the headphones."""
+    mac = args.mac or auto_mac()
+    if args.percent is None:
+        cur = audio_volume(mac)
+        if cur is None:
+            print("no PipeWire/PulseAudio output sink found for the headphones")
+            return EXIT_ERROR
+        pct, muted = cur
+        print(f"output volume: {pct}%" + (" (muted)" if muted else ""))
+        return EXIT_OK
+    print(audio_volume_set(args.percent, mac))
+    return EXIT_OK
+
+
 def cmd_models(args) -> int:
     print(f"{'model':<12} {'protocol':<9} {'BT':<5} codecs / profiles")
     for key, spec in MODELS.items():
@@ -1588,6 +1751,20 @@ def cmd_selftest(args) -> int:
     check("bluetoothctl parsers", _parse_powered("Controller AA\nPowered: yes") is True
           and _parse_powered("Powered: no") is False and _parse_powered("nothing") is None
           and bt_scan.__defaults__ == (12,))
+    check("speak-to-chat parsing", _parse_stc(b"\xf9\x05\x01\x01") is True
+          and _parse_stc(b"\xf9\x05\x01\x00") is False
+          and _parse_stc(b"\xf9\x05\x02\x00") is None
+          and _parse_stc(b"\xf9\x05") is None
+          and SPEAK_TO_CHAT_MODELS >= {"wh-1000xm4", "wh-1000xm5", "wh-1000xm6"}
+          and not any("xm3" in m for m in SPEAK_TO_CHAT_MODELS))
+    _devs = [{"name": "bluez_output.44_23_25_C5_BB_8B.1", "id": 54,
+              "volume": {"channels": {"*": 0.65}}, "mute": {"value": False}},
+             {"name": "bluez_output.AA_BB_CC_DD_EE_FF.1", "id": 7,
+              "volume": {"channels": {"*": 0.2, "front-left": 0.4}}, "mute": True}]
+    check("volume helpers", _pick_bluez_sink(_devs, "44:23:25:C5:BB:8B")["id"] == 54
+          and _pick_bluez_sink(_devs, None)["id"] == 54
+          and _vol_pct(_devs[1]) == 30 and _vol_muted(_devs[0]) is False and _vol_muted(_devs[1]) is True
+          and _vol_pct(None) is None)
     check("codec names", codec_from_profile("a2dp_sink_ldac") == "LDAC"
           and codec_from_profile("bluez_output.aptx_hd") == "aptX HD"
           and codec_from_profile("x", "Hands-Free (codec LC3)") == "LC3"
@@ -1740,6 +1917,14 @@ def build_parser() -> argparse.ArgumentParser:
                    nargs="?", default="status")
     btp.add_argument("mac", nargs="?", default=None, help="target device (default: the paired headphones)")
     btp.set_defaults(func=cmd_bluetooth)
+
+    st = sub.add_parser("stc", help="speak-to-chat: status|on|off")
+    st.add_argument("action", choices=["status", "on", "off"], nargs="?", default="status")
+    st.set_defaults(func=cmd_stc)
+
+    vo = sub.add_parser("volume", help="show or set output volume (0-130)")
+    vo.add_argument("percent", nargs="?", type=int, default=None)
+    vo.set_defaults(func=cmd_volume)
     sub.add_parser("devices", help="list paired devices and flag Sony ones").set_defaults(func=cmd_devices)
     sub.add_parser("models", help="known models, protocol generations, Bluetooth versions and codecs"
                    ).set_defaults(func=cmd_models)
