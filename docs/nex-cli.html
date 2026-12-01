@@ -1,0 +1,31 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+  body { margin:0; background:#15161a; font-family:system-ui; display:flex; justify-content:center; padding:26px; }
+  .term { background:#101114; border-radius:10px; width:760px; box-shadow:0 14px 50px rgba(0,0,0,.6); border:1px solid #26282e; }
+  .bar { height:36px; border-bottom:1px solid #26282e; display:flex; align-items:center; padding:0 14px; gap:7px; }
+  .d { width:11px; height:11px; border-radius:50%; } .r{background:#5e6068}.y{background:#5e6068}.g{background:#5e6068}
+  .t { flex:1; text-align:center; color:#7c7f88; font-size:13px; }
+  pre { padding:18px 22px 22px; color:#cfd2d9; font-family:"DejaVu Sans Mono",monospace; font-size:14px; line-height:1.55; margin:0; }
+  .p { color:#8ec07c; } .o { color:#e8e8e8; } .m { color:#7c7f88; } .ok { color:#9ece6a; } .w { color:#e0af68; }
+</style></head><body><div class="term"><div class="bar"><span class="d r"></span><span class="d y"></span><span class="d g"></span><span class="t">nex — 80×24</span></div>
+<pre><span class="p">$</span> nex doctor
+<span class="o">WH-1000XM5 · 88:2C:5A:11:22:33 · control channel 22</span>
+<span class="m">audio      </span> <span class="ok">✓</span> LDAC (a2dp_sink, codec LDAC)
+<span class="m">protocol   </span> <span class="ok">✓</span> V2 (XM5)
+<span class="m">battery    </span> <span class="w">⚠</span> not authorized — run: nex pair
+<span class="m">bluetooth  </span> <span class="ok">✓</span> hci0 powered, device connected
+<span class="ok">✓ ready — 1 fixable issue</span>
+
+<span class="p">$</span> nex pair
+<span class="m">authorizing on the desktop Bluetooth panel…</span>
+<span class="m">retrying read-only commands…</span>
+<span class="ok">✓ battery 74% (in use)</span>
+<span class="ok">✓ all status fields readable</span>
+
+<span class="p">$</span> nex battery --follow
+<span class="o">74%  in use    19:02:11</span>
+<span class="o">74%  in use    19:03:11</span>
+<span class="m">^C</span>
+
+<span class="p">$</span> nex codec --set LDAC
+<span class="ok">✓ High Fidelity Playback (A2DP Sink, codec LDAC)</span>
+</pre></div></body></html>

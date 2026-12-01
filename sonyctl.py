@@ -37,7 +37,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 # Vendor services the Headphones Connect app talks to.
 # V1 "MDR control": WH-1000XM2/XM3/XM4 generation.
@@ -1495,8 +1495,8 @@ def setup_logging(verbosity: int, log_file: str | None) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="sonyctl", description="Control and debug Sony WH-1000XM4/XM5/XM6 headphones on Linux. (Standalone binary: run with no arguments or `gui` for the window.)")
-    p.add_argument("--version", action="version", version=f"sonyctl {VERSION}")
+    p = argparse.ArgumentParser(prog="nex", description="Control and debug Sony WH-1000XM4/XM5/XM6 headphones on Linux. (Standalone binary: run with no arguments or `gui` for the window.)")
+    p.add_argument("--version", action="version", version=f"nex {VERSION}")
     p.add_argument("--mac", help="headphone address (auto-detected from paired devices if omitted)")
     p.add_argument("--channel", type=int, help="RFCOMM channel (auto-detected and cached if omitted)")
     p.add_argument("--protocol", choices=["auto", GEN_V1, GEN_V2], default="auto",

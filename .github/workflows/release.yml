@@ -52,21 +52,21 @@ jobs:
       - name: Build binary
         run: |
           ./build.sh
-          test -x dist/sonyctl
-          ls -lh dist/sonyctl
-          file dist/sonyctl
+          test -x dist/nex
+          ls -lh dist/nex
+          file dist/nex
 
       - name: Package release archive
         run: |
-          stage="sonyctl-release/sonyctl"
+          stage="nex-release/nex"
           mkdir -p "$stage"
-          cp dist/sonyctl "$stage/sonyctl"
+          cp dist/nex "$stage/nex"
           cp install.sh "$stage/install.sh"
-          chmod +x "$stage/sonyctl" "$stage/install.sh"
-          tar czf sonyctl-linux-x86_64.tar.gz -C sonyctl-release sonyctl
+          chmod +x "$stage/nex" "$stage/install.sh"
+          tar czf nex-linux-x86_64.tar.gz -C nex-release nex
           echo "Archive contents:"
-          tar tzvf sonyctl-linux-x86_64.tar.gz
-          sha256sum sonyctl-linux-x86_64.tar.gz
+          tar tzvf nex-linux-x86_64.tar.gz
+          sha256sum nex-linux-x86_64.tar.gz
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -74,19 +74,18 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         with:
           tag_name: ${{ env.TAG }}
-          name: sonyctl ${{ env.TAG }}
-          files: sonyctl-linux-x86_64.tar.gz
+          name: NEX ${{ env.TAG }}
+          files: nex-linux-x86_64.tar.gz
           body: |
             Standalone **x86_64 Linux** binary — Python and Tk are bundled, nothing else to install.
             Works on Arch/CachyOS, Ubuntu 24.04+, and SteamOS in Desktop Mode.
 
             ```bash
-            tar xzf sonyctl-linux-x86_64.tar.gz && cd sonyctl
-            ./install.sh      # installs to ~/.local/bin and adds "Sony XM4 Control" to the app menu
-            sonyctl           # opens the window
+            tar xzf nex-linux-x86_64.tar.gz && cd nex
+            ./install.sh      # installs ~/.local/bin/nex + "NEX — Sony headphones" in the app menu
+            nex               # opens the window
             ```
 
-            Any command-line command works the same as the source tool, e.g. `sonyctl battery`,
-            `sonyctl doctor`, `sonyctl gui --demo`.
+            All CLI commands work too: `nex battery`, `nex doctor`, `nex gui --demo`.
 
             See the [README](../../README.md) for full usage and diagnostics.

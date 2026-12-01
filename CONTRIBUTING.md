@@ -1,4 +1,4 @@
-# Contributing to sonyctl
+# Contributing to NEX
 
 Thanks for considering a contribution! sonyctl is a small, single-purpose tool:
 control and diagnose a Sony WH-1000XM4 over Bluetooth on Linux / SteamOS. Keep
