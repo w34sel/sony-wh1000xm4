@@ -67,3 +67,11 @@ nex logs -n 150     # or read the log afterwards
 ```
 
 Attach that output to an issue — it shows exactly what was sent and received.
+
+## Bluetooth tab
+
+*Scan* lists nearby devices live (unnamed BLE beacons are hidden and counted). Click a row to make it
+the target; *Pair* pairs, trusts and connects it in one go, *Connect audio* / *Disconnect audio*
+(re)connects the device and checks the result, and *Unpair* asks first, ends the NEX control link,
+removes the pairing keys and forgets the saved channel. Slow jobs run in their own thread, so battery
+reports and button events keep flowing while a scan or pairing is running.

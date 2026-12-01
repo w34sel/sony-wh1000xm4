@@ -41,3 +41,12 @@ The Bluetooth codec (SBC/AAC/LDAC/LC3) is *not* part of the Sony channel — NEX
 the PipeWire/PulseAudio A2DP profile (`wpctl`/`pactl`) and gates the options by the
 detected model (LC3 only on XM6, aptX never on these). LE-Audio/LC3 reporting differs
 across BlueZ/PipeWire versions, hence the second belt.
+
+## Speak-to-chat (verified on WH-1000XM4, firmware 3.0.1)
+
+`F8 05 01 <0|1>` sets it and the headset confirms with `F9 05 01 <state>` (an `F9 05 02 00`
+companion frame may arrive first; ignore it). The same `F9 05 01 <state>` is pushed unprompted when
+the state changes on the headset itself (two-finger touch-and-hold on the right earcup). The plain
+read request `F8 05` is **not answered** on the XM4, so the state can only be learned from
+notifications; the GUI shows "state unknown until toggled" until the first one arrives.
+`F5 05 00 xx` frames also appear around mode changes and are not decoded yet.

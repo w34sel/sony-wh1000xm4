@@ -38,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
 # defined at all and every connect() dies with AttributeError. Raw bytes are
@@ -814,9 +814,77 @@ def adapter_powered() -> bool | None:
     return _parse_powered(run(["bluetoothctl", "show"])[1])
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\r")
+_MAC_STR = r"[0-9A-F]{2}(?::[0-9A-F]{2}){5}"
+_VALID_MAC = re.compile(_MAC_STR + r"$", re.I)
+
+# bluetoothctl / BlueZ error text -> what it usually means for the user
+_BT_HINTS = (
+    ("page-timeout", "the headphones didn't answer: switched off, out of range, or busy with another device"),
+    ("page timeout", "the headphones didn't answer: switched off, out of range, or busy with another device"),
+    ("authenticationfailed", "the pairing keys no longer match: unpair, then pair again in pairing mode"),
+    ("authentication failed", "the pairing keys no longer match: unpair, then pair again in pairing mode"),
+    ("profile-unavailable", "no audio profile available: is PipeWire/PulseAudio running?"),
+    ("inprogress", "another Bluetooth operation is still running: retry in a few seconds"),
+    ("in progress", "another Bluetooth operation is still running: retry in a few seconds"),
+    ("not ready", "the Bluetooth adapter is off or not ready"),
+    ("notready", "the Bluetooth adapter is off or not ready"),
+    ("connection-attempt-failed", "connection attempt failed: put the headphones in pairing mode or reconnect them once"),
+    ("not available", "the device isn't known yet: scan first, with the headphones in pairing mode"),
+)
+
+
+def check_mac(mac: str) -> str:
+    """Normalised MAC or a LinkError with a plain message."""
+    mac = (mac or "").strip().upper().replace("-", ":")
+    if not _VALID_MAC.match(mac):
+        raise LinkError(f"{mac or 'empty'!r} is not a Bluetooth address (expected AA:BB:CC:DD:EE:FF)")
+    return mac
+
+
 def _bt_fail(out: str, fallback: str) -> LinkError:
+    out = _ANSI_RE.sub("", out or "")
+    low = out.lower()
+    for needle, hint in _BT_HINTS:
+        if needle in low:
+            return LinkError(hint)
     lines = [l.strip() for l in out.splitlines() if "Failed" in l or "Not Available" in l or "Invalid" in l]
     return LinkError(lines[-1] if lines else (out.strip().splitlines()[-1] if out.strip() else fallback))
+
+
+def is_sony_name(name: str) -> bool:
+    return bool(name) and (any(h.lower() in name.lower() for h in NAME_HINTS) or detect_model(name) is not None)
+
+
+def bt_device_state(mac: str, name: str = "") -> dict:
+    """One row for the device list: name plus paired / connected / trusted and a Sony flag."""
+    info = device_info(mac)
+    name = info.get("Name") or info.get("Alias") or name or ""
+    return {"mac": mac, "name": name, "paired": info.get("Paired") == "yes",
+            "connected": info.get("Connected") == "yes", "trusted": info.get("Trusted") == "yes",
+            "sony": bool(info.get("sony_service")) or is_sony_name(name)}
+
+
+def _wait_connected(mac: str, want: bool, seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    while True:
+        if (device_info(mac).get("Connected") == "yes") is want:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.4)
+
+
+def forget_cache(mac: str) -> None:
+    """Drop the saved RFCOMM channel / protocol generation of a device (after unpairing)."""
+    data = load_cache()
+    if data.pop(mac, None) is None and data.pop(mac.upper(), None) is None:
+        return
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except OSError as e:
+        log.debug("could not update channel cache: %s", e)
 
 
 def bt_power(on: bool) -> str:
@@ -827,38 +895,95 @@ def bt_power(on: bool) -> str:
 
 
 def bt_audio(on: bool, mac: str) -> str:
+    """(Dis)connect the device (all its profiles) and verify the result instead of trusting the output."""
+    mac = check_mac(mac)
     rc, out = run(["bluetoothctl", "connect" if on else "disconnect", mac], timeout=30)
-    if "Failed" in out or "Not Available" in out:
-        raise _bt_fail(out, f"could not {'connect' if on else 'disconnect'} audio for {mac}")
-    return f"audio profile {'connected' if on else 'disconnected'}: {mac}"
+    if _wait_connected(mac, on, 6.0 if on else 4.0):
+        return f"{'connected' if on else 'disconnected'}: {mac}"
+    raise _bt_fail(out, f"{mac} did not {'connect' if on else 'disconnect'}")
 
 
 def bt_pair(mac: str, seconds: int = 30) -> str:
+    mac = check_mac(mac)
+    if bt_device_state(mac)["paired"]:
+        run(["bluetoothctl", "trust", mac])
+        return f"already paired with {mac}"
     rc, out = run(["bluetoothctl", "--timeout", str(seconds), "pair", mac], timeout=seconds + 15)
-    if "Successfully paired" not in out:
+    if "Successfully paired" not in out and not bt_device_state(mac)["paired"]:
         raise _bt_fail(out, f"pairing with {mac} failed (is the device in pairing mode?)")
     run(["bluetoothctl", "trust", mac])
     return f"paired with {mac}"
 
 
 def bt_unpair(mac: str) -> str:
+    mac = check_mac(mac)
+    run(["bluetoothctl", "disconnect", mac], timeout=10)   # a clean disconnect before the keys go away
     rc, out = run(["bluetoothctl", "remove", mac], timeout=15)
-    if "Failed" in out:
+    if any(m == mac for m, _ in paired_devices()):
         raise _bt_fail(out, f"could not remove {mac}")
+    forget_cache(mac)
     return f"removed {mac} (unpaired)"
 
 
-def bt_scan(seconds: int = 12) -> list[tuple[str, str]]:
-    """Bluetooth discovery for `seconds`; returns (mac, name) of everything seen."""
-    try:
-        p = subprocess.run(["bluetoothctl", "--timeout", str(seconds), "scan", "on"],
-                           capture_output=True, text=True, input="", timeout=seconds + 5)
-        out = p.stdout
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+def _parse_scan(out: str) -> dict[str, str]:
+    """mac -> name from bluetoothctl scan output.
+
+    Only [NEW] lines and Name:/Alias: changes carry names; [CHG] RSSI / ManufacturerData lines are
+    ignored. Devices without a name come back with an empty string."""
     seen: dict[str, str] = {}
-    for m in re.finditer(r"Device\s+(" + MAC_RE.pattern + r")\s*(.*)", out or "", re.I):
-        seen[m.group(1).upper()] = m.group(2).strip() or seen.get(m.group(1).upper(), "")
+    for line in _ANSI_RE.sub("", out or "").splitlines():
+        m = re.search(r"\[(NEW|CHG|DEL)\]\s+Device\s+(" + _MAC_STR + r")\s*(.*)$", line, re.I)
+        if not m:
+            continue
+        kind, mac, rest = m.group(1).upper(), m.group(2).upper(), m.group(3).strip()
+        if kind == "DEL":
+            continue
+        if kind == "NEW":
+            name = rest
+        else:
+            nm = re.match(r"(?:Name|Alias):\s*(.+)$", rest)
+            name = nm.group(1).strip() if nm else None
+        if name is None:
+            seen.setdefault(mac, "")
+            continue
+        if name.replace("-", ":").upper() == mac:   # unnamed: bluetoothctl prints the address instead
+            name = ""
+        seen[mac] = name or seen.get(mac, "")
+    return seen
+
+
+def bt_scan(seconds: int = 12, *, on_device=None, proc_box: list | None = None) -> list[tuple[str, str]]:
+    """Bluetooth discovery for `seconds`; returns (mac, name) of everything seen.
+
+    `on_device(mac, name)` is called as devices show up or get a name; `proc_box` receives the
+    bluetoothctl process so another thread can stop the scan early with proc.terminate()."""
+    try:
+        p = subprocess.Popen(["bluetoothctl", "--timeout", str(seconds), "scan", "on"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             text=True, errors="replace")
+    except FileNotFoundError:
+        raise LinkError("bluetoothctl not found: install BlueZ (bluez-utils)") from None
+    if proc_box is not None:
+        proc_box.append(p)
+    seen: dict[str, str] = {}
+    t0 = time.monotonic()
+    try:
+        for line in p.stdout:
+            for mac, name in _parse_scan(line).items():
+                if mac not in seen or (name and seen[mac] != name):
+                    seen[mac] = name or seen.get(mac, "")
+                    if on_device:
+                        on_device(mac, seen[mac])
+            if time.monotonic() - t0 > seconds + 5:
+                p.kill()
+                break
+    finally:
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        if proc_box is not None and p in proc_box:
+            proc_box.remove(p)
     return sorted(seen.items())
 
 
@@ -1018,6 +1143,20 @@ def detect_audio_model(tool: str, target: str) -> str | None:
 SPEAK_TO_CHAT_MODELS = frozenset(
     m for m in MODELS if m in ("wh-1000xm4", "wh-1000xm5", "wh-1000xm6",
                                "wf-1000xm4", "wf-1000xm5"))
+
+
+# Models that predate speak-to-chat (introduced with the XM4 generation): never send F8 to these.
+SPEAK_TO_CHAT_UNSUPPORTED = frozenset({"wh-1000xm3", "wh-1000xm2", "mdr-1000x", "wf-1000xm3"})
+
+
+def stc_support(model: str | None) -> str:
+    """'yes' = known to have it (automatic features allowed), 'no' = known not to,
+    'maybe' = unknown model: only on an explicit user toggle, and trusted once it confirms."""
+    if model in SPEAK_TO_CHAT_MODELS:
+        return "yes"
+    if model in SPEAK_TO_CHAT_UNSUPPORTED:
+        return "no"
+    return "maybe"
 
 
 def _parse_stc(item):
@@ -1651,10 +1790,13 @@ def cmd_bluetooth(args) -> int:
         print(bt_power(False))
     elif action == "scan":
         found = bt_scan()
+        named = [(m, n) for m, n in found if n]
         if not found:
             print("no devices found")
-        for mac, name in found:
+        for mac, name in named:
             print(f"  {mac}  {name}")
+        if len(found) > len(named):
+            print(f"  (+{len(found) - len(named)} devices without a name hidden)")
     elif action in ("connect", "disconnect"):
         mac = (args.mac or "").upper() or auto_mac()
         if not mac:
@@ -1765,6 +1907,14 @@ def cmd_logs(args) -> int:
     return EXIT_OK
 
 
+def _raises_linkerror(fn, *a) -> bool:
+    try:
+        fn(*a)
+    except LinkError:
+        return True
+    return False
+
+
 def cmd_selftest(args) -> int:
     failures = 0
 
@@ -1785,7 +1935,22 @@ def cmd_selftest(args) -> int:
           and _parse_stc(b"\xf9\x05") is None
           and _parse_stc(Frame(DT_MDR, 0, b"\xf9\x05\x01\x01", True, b"")) is True
           and SPEAK_TO_CHAT_MODELS >= {"wh-1000xm4", "wh-1000xm5", "wh-1000xm6"}
-          and not any("xm3" in m for m in SPEAK_TO_CHAT_MODELS))
+          and not any("xm3" in m for m in SPEAK_TO_CHAT_MODELS)
+          and [stc_support(m) for m in ("wh-1000xm4", "wh-1000xm3", "wh-ch720n", None)]
+          == ["yes", "no", "maybe", "maybe"]
+          and SPEAK_TO_CHAT_UNSUPPORTED.isdisjoint(SPEAK_TO_CHAT_MODELS))
+    _scan = ("\x1b[0;92m[NEW]\x1b[0m Device 14:3F:A6:F8:B5:FE WH-1000XM4\n"
+             "[CHG] Device 14:3F:A6:F8:B5:FE RSSI: 0xffffffc5 (-59)\n"
+             "[NEW] Device 5C:AA:11:22:33:44 5C-AA-11-22-33-44\n"
+             "[CHG] Device 5C:AA:11:22:33:44 ManufacturerData.Key: 0x004c (76)\n"
+             "[CHG] Device 5C:AA:11:22:33:44 Name: Living Room TV\n"
+             "[DEL] Device 99:99:99:99:99:99 gone\n")
+    check("scan parser keeps names, ignores RSSI noise",
+          _parse_scan(_scan) == {"14:3F:A6:F8:B5:FE": "WH-1000XM4", "5C:AA:11:22:33:44": "Living Room TV"})
+    check("MAC validation", check_mac("14-3f-a6-f8-b5-fe") == "14:3F:A6:F8:B5:FE"
+          and all(_raises_linkerror(check_mac, bad) for bad in ("", "xyz", "14:3F:A6:F8:B5")))
+    check("bluez error hints", str(_bt_fail("Failed to connect: org.bluez.Error.Failed br-connection-page-timeout", ""))
+          .startswith("the headphones didn't answer"))
     class _FakeLink:  # replays what a WH-1000XM4 sent: F9 05 02 first, the 05 01 state a bit later
         def __init__(self, frames):
             self.inbox, self.sent, self.timeout, self._frames = [], [], 0.3, list(frames)
