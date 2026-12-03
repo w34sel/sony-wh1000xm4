@@ -57,7 +57,8 @@ DEFAULTS = {
     "low_battery_level": 20,
     "full_notify": True,
     "connection_notify": False,
-    "stc_keep_off": False,       # switch speak-to-chat off after connecting and whenever it gets switched on
+    "stc_keep_off": True,        # keep speak-to-chat off: switched off after connecting and whenever it gets switched on
+    "settings_rev": 2,           # bumped when a default changes meaning (rev 2: stc_keep_off is on by default)
     "live_updates": True,        # follow volume, codec, Bluetooth devices and battery changes as they happen
     "poll_minutes": 5,
     "tray_hint_shown": False,
@@ -70,6 +71,8 @@ def load_settings() -> dict:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             stored = json.load(f)
         data.update({k: v for k, v in stored.items() if k in DEFAULTS})
+        if stored.get("settings_rev", 1) < 2:      # settings saved before keep-off became the default
+            data["stc_keep_off"], data["settings_rev"] = True, 2
     except (OSError, ValueError):
         pass
     data["autostart"] = os.path.exists(AUTOSTART_FILE)  # the file is the truth
@@ -326,8 +329,7 @@ class Worker(threading.Thread):
         self.demo_codec = "LDAC"
         self.demo_vol = 65
         self._last_vol = None
-        self.demo_stc = False
-        self.stc_keep_off = False
+        self.stc_keep_off = True
         self.stc_level = "maybe"      # yes / no / maybe, see sonyctl.stc_support()
         self.live_poll = True         # re-read the NC/ambient state every few seconds (see do_configure)
         self.next_asm_poll = 0.0
@@ -417,7 +419,6 @@ class Worker(threading.Thread):
             self.submit("volume", True)
         stc = sc._parse_stc(f) if self.stc_level == "yes" else None
         if stc is not None:
-            self.post("stc", on=stc, known=True)
             # keep-off: undo it when it gets switched on (gesture, phone app), at most every 5 s
             if stc and self.stc_keep_off and time.monotonic() - self._stc_forced_at > 5.0:
                 self._stc_forced_at = time.monotonic()
@@ -530,10 +531,13 @@ class Worker(threading.Thread):
     def _poll_asm(self):
         """Safety net next to the headset's own notifications: NC/ambient changed by the phone app,
         the touch panel or a firmware quirk shows up within a few seconds even if no notify arrives."""
+        self.link.quiet = True            # don't fill the log with a TX/RX pair every few seconds
         try:
             self.handle(self.link.asm_status())
         except sc.LinkTimeout:
             log.debug("ambient poll: no answer")
+        finally:
+            self.link.quiet = False
 
     def do_configure(self, auto_reconnect: bool, poll_minutes: float, stc_keep_off: bool = False,
                      live: bool = True):
@@ -637,42 +641,22 @@ class Worker(threading.Thread):
         log.info("%s", sc.audio_volume_set(int(pct), sc.auto_mac()))
 
     def do_stc(self):
-        if self.stc_level == "no":
-            self.post("stc", on=None, known=False)   # this model has no speak-to-chat
+        """Connect / Refresh: with "Keep speak-to-chat off" on, make sure it is off."""
+        if not (self.stc_keep_off and self.stc_level == "yes" and self.link and not self.demo):
             return
-        if self.demo:
-            self.post("stc", on=self.demo_stc, known=True)
-            return
-        if not self.link:
-            return
-        st = sc.stc_state(self.link)
-        if st is not None:
-            self.post("stc", on=st, known=True)
-        else:
-            self.post("stc", on=None, known=True, unsure=True)   # e.g. WH-1000XM4: state can't be read
-        if self.stc_keep_off and self.stc_level == "yes" and st is not False:
+        if sc.stc_state(self.link) is not False:        # on, or the headset didn't say
             self._stc_forced_at = time.monotonic()
             self.do_set_stc(False)
 
     def do_set_stc(self, on):
-        if self.demo:
-            self.demo_stc = bool(on)
-            self.post("stc", on=self.demo_stc, known=True)
-            return
-        if not self.link:
-            raise sc.LinkError("connect first")
-        if self.stc_level == "no":
-            self.post("error", msg="speak-to-chat isn't available on this model")
+        if self.demo or not self.link or self.stc_level == "no":
             return
         res = sc.stc_set(self.link, bool(on))
         if res is None:
-            # not confirmed: report it, but keep the connection (a LinkError here would drop the link)
+            # not confirmed: only log it, and keep the connection (a LinkError would drop the link)
             log.warning("the headphones did not confirm speak-to-chat (F9 05 01); this model may not support it")
-            self.post("error", msg="speak-to-chat: no confirmation from the headphones")
-            return
-        if self.stc_level == "maybe":
+        elif self.stc_level == "maybe":
             self.stc_level = "yes"   # an unlisted model confirmed it: trust it for this session
-        self.post("stc", on=res, known=True)
 
     # -- Bluetooth audio codec (host side: PipeWire / PulseAudio profiles)
     def do_codecs(self):
@@ -854,12 +838,6 @@ class App:
                                    command=self.volume_moved, style="Card.Horizontal.TScale")
         self.vol_scale.pack(fill="x", pady=(8, 0))
 
-        # Speak-to-chat (headset feature: pauses music when you start speaking)
-        self.stc = tk.BooleanVar(value=False)
-        self.stc_chk = ttk.Checkbutton(sound_card, text="Speak-to-chat (pause when you speak)",
-                                       variable=self.stc, style="Card.TCheckbutton",
-                                       command=self.stc_toggled)
-        self.stc_chk.pack(anchor="w", pady=(12, 0))
 
         # details: everything advanced (device, settings, log, raw) hidden by default
         self.details_btn = ttk.Button(outer, text="Details", style="Ghost.TButton", command=self.toggle_details)
@@ -1008,7 +986,7 @@ class App:
                 ("Connection & alerts", [("auto_reconnect", "Auto-reconnect"), ("low_battery_notify", "Low battery at"),
                                          ("full_notify", "Fully charged alert"),
                                          ("connection_notify", "Connect / disconnect alerts"),
-                                         ("stc_keep_off", "Keep speak-to-chat off"),
+                                         ("stc_keep_off", "Keep speak-to-chat off (default)"),
                                          ("live_updates", "Live updates (volume, devices, battery)")])]
         for c, (heading, rows) in enumerate(cols):
             frame = ttk.Frame(tab, style="Bg.TFrame")
@@ -1358,11 +1336,6 @@ class App:
             self.root.after_cancel(self._voljob)
         self._voljob = self.root.after(350, lambda: self.worker.submit("set_volume", pct))
 
-    def stc_toggled(self):
-        if self.suppress:
-            return
-        self.worker.submit("set_stc", self.stc.get())
-
     def apply_asm(self):
         self.level_job = None
         if self.suppress or not self.connected:
@@ -1473,16 +1446,6 @@ class App:
         self.suppress = True
         self.vol.set(int(pct))
         self.vol_val.configure(text=f"{int(pct)}%" + (" · muted" if muted else ""))
-        self.root.after(50, lambda: setattr(self, "suppress", False))
-
-    def on_stc(self, on, known=True, unsure=False):
-        self.suppress = True
-        if on is not None:
-            self.stc.set(bool(on))
-        base = "Speak-to-chat (pause when you speak)"
-        self.stc_chk.configure(text=base + (" — not available on this model" if not known else
-                                            " — state unknown until toggled" if unsure else ""))
-        self.stc_chk.state(["!disabled"] if known else ["disabled"])
         self.root.after(50, lambda: setattr(self, "suppress", False))
 
     # -- device list (Device tab)
@@ -1599,8 +1562,10 @@ class App:
         self.suppress = True
         try:
             self.mode.set(mode if mode in dict(MODES) else "nc")
-            self.level.set(max(1, level))
-            self.level_val.configure(text=str(max(1, level)))
+            if level > 0:
+                # noise canceling / off report level 0: keep showing the last ambient level instead of 1
+                self.level.set(level)
+                self.level_val.configure(text=str(level))
             self.voice.set(voice)
             self.update_ambient_controls()
         finally:

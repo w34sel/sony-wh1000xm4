@@ -537,6 +537,7 @@ class SonyLink:
         self.stats = {"tx": 0, "rx": 0, "bad_frames": 0, "acks_sent": 0}
         self.generation = generation or GEN_V1
         self.generation_locked = bool(generation)   # user said --protocol: never auto-switch
+        self.quiet = False      # background polling: TX/RX lines go to debug instead of info
         self.asm_subtype: int | None = GENERATIONS[self.generation].asm_subtypes[0]
         self.model: str | None = None               # MODELS key if known
 
@@ -638,14 +639,14 @@ class SonyLink:
             if item.dtype == DT_ACK:
                 log.debug("RX ACK seq=%d", item.seq)
             else:
-                log.info("RX %s", describe_frame(item))
+                (log.debug if self.quiet else log.info)("RX %s", describe_frame(item))
                 if item.checksum_ok:
                     self._ack(item)
             frames.append(item)
         return frames
 
     def send(self, payload: bytes, dtype: int = DT_MDR, wait_ack: bool = True) -> None:
-        log.info("TX %s", describe_payload(payload))
+        (log.debug if self.quiet else log.info)("TX %s", describe_payload(payload))
         frame = encode_frame(dtype, self.seq, payload)
         what = f"type={DATA_TYPES.get(dtype, hex(dtype))} seq={self.seq} payload={hexs(payload)}"
         if not wait_ack:
@@ -750,7 +751,8 @@ class SonyLink:
                     if gen != self.generation and not self.generation_locked:
                         self.set_generation(gen, reason=f"ASM GET 0x66 0x{sub:02x} answered")
                     self.asm_subtype = sub
-                    log.info("ambient-sound control answers on inquired type 0x%02x", sub)
+                    (log.debug if self.quiet else log.info)(
+                        "ambient-sound control answers on inquired type 0x%02x", sub)
                     return f
         finally:
             self.timeout, self.retries = saved
@@ -1147,8 +1149,9 @@ def detect_audio_model(tool: str, target: str) -> str | None:
 # Verified on a WH-1000XM4 (firmware 3.0.1, protocol v1): set + notify work as above. `F8 05` (what
 # versions up to 2.5.3 sent as a "read") is NOT answered: F8 is SET_PARAM. The read follows the same
 # numbering as ASM (0x66 get / 0x67 ret / 0x68 set / 0x69 notify): GET_PARAM is `F6 05`, answered by
-# `F7 05 01 <state>` (unverified on hardware — the log shows whether a headset answers; if not, the
-# state is only learned from F9 05 01 notifications and the window says "state unknown").
+# `F7 05 00 <state>` on the WH-1000XM4 (the answer was `f7 05 00 01` right after a session that left
+# it switched on; the 01 is read as "on"). If a headset doesn't answer, the state is only learned from
+# F9 05 01 notifications and the window says "state unknown".
 
 SPEAK_TO_CHAT_MODELS = frozenset(
     m for m in MODELS if m in ("wh-1000xm4", "wh-1000xm5", "wh-1000xm6",
@@ -1190,8 +1193,10 @@ def headset_volume_percent(raw: int) -> int:
 def _parse_stc(item):
     """Pick the enabled flag out of an F9 05 01 <state> notification (bytes or Frame)."""
     payload = getattr(item, "payload", item)
-    if len(payload) >= 4 and payload[0] in (0xF7, 0xF9) and payload[1] == 0x05 and payload[2] == 0x01:
-        return payload[3] == 1
+    if len(payload) >= 4 and payload[1] == 0x05:
+        # notification F9 05 01 <state>; the answer to F6 05 on the XM4 reads F7 05 00 <state>
+        if (payload[0] == 0xF9 and payload[2] == 0x01) or (payload[0] == 0xF7 and payload[2] in (0x00, 0x01)):
+            return payload[3] == 1
     return None
 
 
@@ -2020,9 +2025,11 @@ def cmd_selftest(args) -> int:
           == [5, 14, 0, None, None]
           and headset_volume_percent(5) == 17 and headset_volume_percent(14) == 47 and headset_volume_percent(30) == 100
           and "headset volume 5/30 (17%)" in describe_payload(bytes.fromhex("a9012005")))
-    check("speak-to-chat RET_PARAM F7 05 01 <state> is understood too",
-          _parse_stc(bytes.fromhex("f7050101")) is True and _parse_stc(bytes.fromhex("f7050100")) is False
-          and _parse_stc(bytes.fromhex("f7050200")) is None)
+    check("speak-to-chat RET_PARAM (F7 05 00|01 <state>) is understood",
+          _parse_stc(bytes.fromhex("f7050001")) is True and _parse_stc(bytes.fromhex("f7050000")) is False
+          and _parse_stc(bytes.fromhex("f7050101")) is True and _parse_stc(bytes.fromhex("f7050100")) is False
+          and _parse_stc(bytes.fromhex("f7050200")) is None and _parse_stc(bytes.fromhex("f5050001")) is None
+          and _parse_stc(bytes.fromhex("f9050001")) is None)
     check("volume parsing (real pactl/wpctl output)",
           parse_pa_volume("Volume: front-left: 16384 /  25% / -36.12 dB,   front-right: 16384 /  25% / -36.12 dB\n"
                           "        balance 0.00\n") == 25

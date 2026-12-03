@@ -8,6 +8,18 @@ the release build is a single binary with no dependencies.
 
 ![NEX window](docs/nex-control-center.png)
 
+## Tested on
+
+**CachyOS (KDE Plasma) with a Sony WH-1000XM4** (firmware 3.0.1) — real-hardware testing,
+and much of the protocol knowledge in here comes from those captures.
+
+Other Linux distros and 1000X models use the same protocol generations, but they have not
+all been proven on real hardware yet — **your test report is what makes this tool better**.
+Try it on your headphones, and if something misbehaves (or works!), please open an
+[issue](https://github.com/w34sel/sony-wh1000xm4/issues) — logs from `nex -vv …` help a lot.
+Pull requests are very welcome too; see [CONTRIBUTING.md](CONTRIBUTING.md)
+and [docs/PROTOCOL.md](docs/PROTOCOL.md) for how the frames work.
+
 ## Features
 
 - **Battery** with charging state — live updates, tray icon, low-battery alerts.
