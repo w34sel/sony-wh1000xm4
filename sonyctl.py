@@ -38,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.5.3"
+VERSION = "2.5.4"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
 # defined at all and every connect() dies with AttributeError. Raw bytes are
@@ -247,7 +247,11 @@ CMD_NAMES = {
     0x10: "BATTERY_REQUEST", 0x11: "BATTERY_REPLY", 0x13: "BATTERY_NOTIFY",
     0x22: "BATTERY2_REQUEST", 0x23: "BATTERY2_REPLY",  # V2 (XM5/XM6 era)
     0x66: "ASM_GET", 0x67: "ASM_REPLY", 0x68: "ASM_SET", 0x69: "ASM_NOTIFY",
-    0xF8: "STC_SET", 0xF9: "STC_NOTIFY",   # speak-to-chat (seen on WH-1000XM4 fw 3.0.1)
+    # system parameters, same get/ret/set/notify numbering as ASM above (0x66..0x69): speak-to-chat is
+    # parameter 0x05 (seen on WH-1000XM4 fw 3.0.1). 0xF6/0xF7 are inferred from that pattern.
+    0xF5: "SYS_NTFY_STATUS", 0xF6: "SYS_GET_PARAM", 0xF7: "SYS_RET_PARAM",
+    0xF8: "SYS_SET_PARAM", 0xF9: "SYS_NTFY_PARAM",
+    0xA9: "VOLUME_NOTIFY",
 }
 
 EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT, EXIT_ENV = 0, 1, 2, 3
@@ -482,10 +486,14 @@ def describe_payload(payload: bytes) -> str:
                 voice = "on" if state["voice"] else "off"
                 return (f"{name}: {mode}, ambient level {state['level']}, focus on voice {voice}"
                         f" [protocol {state['generation']}, type 0x{state['subtype']:02x}]")
-        if cmd == 0xF9:
+        if cmd in (0xF7, 0xF9):
             st = _parse_stc(payload)
             if st is not None:
                 return f"{name}: speak-to-chat {'on' if st else 'off'}"
+        if cmd == 0xA9:
+            hv = parse_headset_volume(payload)
+            if hv is not None:
+                return f"{name}: headset volume {hv}/{HEADSET_VOLUME_MAX} ({headset_volume_percent(hv)}%)"
         if cmd == 0x05 and len(payload) >= 3:
             n = payload[2]
             text = payload[3:3 + n].decode("ascii", errors="replace")
@@ -1136,9 +1144,11 @@ def detect_audio_model(tool: str, target: str) -> str | None:
 #   F9 05 01 <state>   (the new state; also pushed unprompted when the state is changed on the
 #                       headset itself, e.g. the two-finger touch-and-hold gesture)
 #   F9 05 02 <x>       unrelated companion notification, ignored
-# Verified on a WH-1000XM4 (firmware 3.0.1, protocol v1): set + notify work as above, but the
-# plain read request `F8 05` is NOT answered, so the state cannot be queried — only learned from
-# F9 05 01 notifications.
+# Verified on a WH-1000XM4 (firmware 3.0.1, protocol v1): set + notify work as above. `F8 05` (what
+# versions up to 2.5.3 sent as a "read") is NOT answered: F8 is SET_PARAM. The read follows the same
+# numbering as ASM (0x66 get / 0x67 ret / 0x68 set / 0x69 notify): GET_PARAM is `F6 05`, answered by
+# `F7 05 01 <state>` (unverified on hardware — the log shows whether a headset answers; if not, the
+# state is only learned from F9 05 01 notifications and the window says "state unknown").
 
 SPEAK_TO_CHAT_MODELS = frozenset(
     m for m in MODELS if m in ("wh-1000xm4", "wh-1000xm5", "wh-1000xm6",
@@ -1159,10 +1169,28 @@ def stc_support(model: str | None) -> str:
     return "maybe"
 
 
+HEADSET_VOLUME_MAX = 30      # the XM4 has 31 volume steps (0-30)
+
+
+def parse_headset_volume(item) -> int | None:
+    """Raw headset volume (0-30) from the unprompted `A9 01 20 <vv>` notification, else None.
+
+    Seen on a WH-1000XM4: changing the output volume to 0/17/22/47 % produced 00/05/07/0E, which is
+    percent * 30 / 100. It fires for every volume change, including the touch-panel swipe."""
+    payload = getattr(item, "payload", item)
+    if len(payload) >= 4 and payload[0] == 0xA9 and payload[1] == 0x01 and payload[2] == 0x20:
+        return payload[3]
+    return None
+
+
+def headset_volume_percent(raw: int) -> int:
+    return round(min(raw, HEADSET_VOLUME_MAX) * 100 / HEADSET_VOLUME_MAX)
+
+
 def _parse_stc(item):
     """Pick the enabled flag out of an F9 05 01 <state> notification (bytes or Frame)."""
     payload = getattr(item, "payload", item)
-    if len(payload) >= 4 and payload[0] == 0xF9 and payload[1] == 0x05 and payload[2] == 0x01:
+    if len(payload) >= 4 and payload[0] in (0xF7, 0xF9) and payload[1] == 0x05 and payload[2] == 0x01:
         return payload[3] == 1
     return None
 
@@ -1194,11 +1222,11 @@ def stc_state(link: "SonyLink"):
         return pending
     if getattr(link, "stc_read_unsupported", False):
         return None
-    link.send(bytes([0xF8, 0x05]))
+    link.send(bytes([0xF6, 0x05]))          # SYS_GET_PARAM, parameter 0x05 = speak-to-chat
     state = _stc_wait(link, min(link.timeout, 2.0))
     if state is None:
         link.stc_read_unsupported = True
-        log.info("speak-to-chat state can't be read on this model; it will be learned from notifications")
+        log.info("speak-to-chat state: no answer to F6 05; it will be learned from notifications")
     return state
 
 
@@ -1257,45 +1285,85 @@ def _vol_muted(dev):
     return bool(m) if m is not None else None
 
 
+def _pa(cmd: list[str], timeout: int = 10) -> tuple[str, str]:
+    """pactl/wpctl in the C locale: their output is translated otherwise ("Lautstärke: ...")."""
+    env = dict(os.environ, LC_ALL="C", LANG="C", LANGUAGE="C")
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return p.stdout, p.stderr
+    except FileNotFoundError:
+        return "", cmd[0] + ": not installed"
+    except Exception as e:
+        return "", str(e)
+
+
+def parse_pa_sinks(out: str) -> list[str]:
+    """Sink names from `pactl list short sinks` (tab-separated: id, name, driver, format, state)."""
+    names = []
+    for line in (out or "").splitlines():
+        cols = line.split("\t") if "\t" in line else line.split()
+        if len(cols) > 1:
+            names.append(cols[1])
+    return names
+
+
+def parse_pa_volume(out: str) -> int | None:
+    """Percent from `pactl get-sink-volume`: 'Volume: front-left: 16384 /  25% / -36.12 dB, ...'."""
+    m = re.search(r"/\s*(\d+)%\s*/", out or "") or re.search(r"(\d+)%", out or "")
+    return int(m.group(1)) if m else None
+
+
+def parse_wpctl_volume(out: str) -> tuple[int, bool] | None:
+    """'Volume: 0.25 [MUTED]' from `wpctl get-volume` -> (25, True)."""
+    m = re.search(r"Volume:\s*([0-9.]+)", out or "")
+    return (round(float(m.group(1)) * 100), "[MUTED]" in out) if m else None
+
+
+def pick_pa_sink(names: list[str], default: str, mac: str | None) -> str | None:
+    """The headphones' sink: by MAC, else the default sink if it is Bluetooth, else any Bluetooth
+    sink, else the default sink (so the slider still does something without Bluetooth audio)."""
+    bluez = [n for n in names if n.lower().startswith(("bluez_output", "bluez_sink"))]
+    if mac:
+        want = mac.upper().replace(":", "_")
+        for n in bluez:
+            if want in n.upper():
+                return n
+    if default in bluez:
+        return default
+    return bluez[0] if bluez else (default or None)
+
+
+def _pa_sink(mac: str | None) -> str | None:
+    out, _ = _pa(["pactl", "list", "short", "sinks"])
+    names = parse_pa_sinks(out)
+    default = _pa(["pactl", "get-default-sink"])[0].strip()
+    return pick_pa_sink(names, default, mac)
+
+
 def audio_volume(mac: str | None = None):
     """Current output volume of the headphones' sink as (percent, muted) or None."""
-    out, err = _sh(["wpctl", "status", "-j"])
-    if out:
-        try:
-            import json
-            devices = json.loads(out).get("audio", {}).get("devices", [])
-        except Exception:
-            devices = []
-        dev = _pick_bluez_sink(devices, mac)
-        if dev is None and not mac:
-            dev = _pick_bluez_sink(devices, None) or next(
-                (d for d in devices if str(d.get("name", "")).lower().startswith("bluez_output")), None)
-        pct = _vol_pct(dev)
+    sink = _pa_sink(mac)
+    if sink:
+        pct = parse_pa_volume(_pa(["pactl", "get-sink-volume", sink])[0])
         if pct is not None:
-            return pct, _vol_muted(dev)
-    out, _ = _sh(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
-    m = re.search(r"Current volume:.*?(\d+)\s*%", out or "")
-    return (int(m.group(1)), None) if m else None
+            mute = _pa(["pactl", "get-sink-mute", sink])[0]
+            return pct, "yes" in mute.lower()
+    return parse_wpctl_volume(_pa(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])[0])
 
 
 def audio_volume_set(percent: int, mac: str | None = None) -> str:
     """Set the output volume of the headphones' sink (0-130, >100 = boost)."""
     percent = max(0, min(130, int(percent)))
-    out, _ = _sh(["wpctl", "status", "-j"])
-    dev = None
-    if out:
-        try:
-            import json
-            dev = _pick_bluez_sink(json.loads(out).get("audio", {}).get("devices", []), mac)
-        except Exception:
-            dev = None
-    if dev is not None:
-        _, err = _sh(["wpctl", "set-volume", str(dev.get("id")), f"{percent}%"])
+    sink = _pa_sink(mac)
+    err = "pactl: no sink found"
+    if sink:
+        _, err = _pa(["pactl", "set-sink-volume", sink, f"{percent}%"])
         if not err:
             return f"output volume set to {percent}%"
-    _, err = _sh(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"])
-    if err:
-        raise LinkError(f"could not set volume: {err.splitlines()[0] if err else 'no PipeWire/PulseAudio found'}")
+    _, err2 = _pa(["wpctl", "set-volume", "-l", "1.3", "@DEFAULT_AUDIO_SINK@", f"{percent}%"])
+    if err2:
+        detail = (err or err2).strip().splitlines()
+        raise LinkError(f"could not set volume: {detail[0] if detail else 'no PipeWire/PulseAudio found'}")
     return f"output volume set to {percent}% (default sink)"
 
 
@@ -1947,6 +2015,27 @@ def cmd_selftest(args) -> int:
              "[DEL] Device 99:99:99:99:99:99 gone\n")
     check("scan parser keeps names, ignores RSSI noise",
           _parse_scan(_scan) == {"14:3F:A6:F8:B5:FE": "WH-1000XM4", "5C:AA:11:22:33:44": "Living Room TV"})
+    check("headset volume notification A9 01 20 vv",
+          [parse_headset_volume(bytes.fromhex(h)) for h in ("a9012005", "a901200e", "a9012000", "a90100", "a9")]
+          == [5, 14, 0, None, None]
+          and headset_volume_percent(5) == 17 and headset_volume_percent(14) == 47 and headset_volume_percent(30) == 100
+          and "headset volume 5/30 (17%)" in describe_payload(bytes.fromhex("a9012005")))
+    check("speak-to-chat RET_PARAM F7 05 01 <state> is understood too",
+          _parse_stc(bytes.fromhex("f7050101")) is True and _parse_stc(bytes.fromhex("f7050100")) is False
+          and _parse_stc(bytes.fromhex("f7050200")) is None)
+    check("volume parsing (real pactl/wpctl output)",
+          parse_pa_volume("Volume: front-left: 16384 /  25% / -36.12 dB,   front-right: 16384 /  25% / -36.12 dB\n"
+                          "        balance 0.00\n") == 25
+          and parse_pa_volume("Lautstärke: front-left: 65536 / 100% / 0.00 dB") == 100
+          and parse_pa_volume("") is None
+          and parse_wpctl_volume("Volume: 0.25 [MUTED]") == (25, True)
+          and parse_wpctl_volume("Volume: 1.00") == (100, False))
+    _names = parse_pa_sinks("45\talsa_output.pci.analog\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n"
+                            "47\tbluez_output.14_3F_A6_F8_B5_FE.1\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n")
+    check("headphone sink picked by MAC, else Bluetooth, else default",
+          pick_pa_sink(_names, "alsa_output.pci.analog", "14:3F:A6:F8:B5:FE") == "bluez_output.14_3F_A6_F8_B5_FE.1"
+          and pick_pa_sink(_names, "alsa_output.pci.analog", None) == "bluez_output.14_3F_A6_F8_B5_FE.1"
+          and pick_pa_sink(_names[:1], "alsa_output.pci.analog", None) == "alsa_output.pci.analog")
     import sonyctl_live as _live
     check("live: pactl events -> what to refresh",
           _live.parse_pactl_event("Event 'change' on sink #53") == {"volume"}

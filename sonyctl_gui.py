@@ -329,6 +329,8 @@ class Worker(threading.Thread):
         self.demo_stc = False
         self.stc_keep_off = False
         self.stc_level = "maybe"      # yes / no / maybe, see sonyctl.stc_support()
+        self.live_poll = True         # re-read the NC/ambient state every few seconds (see do_configure)
+        self.next_asm_poll = 0.0
         self._stc_forced_at = 0.0
         self.codec_target = ("", "")
         self.bt = BtTasks(self)
@@ -374,6 +376,9 @@ class Worker(threading.Thread):
                         self.next_poll = time.monotonic() + self.poll_every
                         log.debug("periodic battery check")
                         self.handle(self.link.battery())
+                    if self.link and self.live_poll and time.monotonic() >= self.next_asm_poll:
+                        self.next_asm_poll = time.monotonic() + self.ASM_POLL_SECONDS
+                        self._poll_asm()
                 elif self.want_connected and self.auto_reconnect and time.monotonic() >= self.next_retry:
                     self.try_reconnect()
                 self.drain()
@@ -408,6 +413,8 @@ class Worker(threading.Thread):
         fw = parse_fw(f.payload)
         if fw:
             self.post("firmware", version=fw)
+        if sc.parse_headset_volume(f) is not None:      # the headset says its volume changed
+            self.submit("volume", True)
         stc = sc._parse_stc(f) if self.stc_level == "yes" else None
         if stc is not None:
             self.post("stc", on=stc, known=True)
@@ -518,7 +525,19 @@ class Worker(threading.Thread):
         else:
             self.post("disconnected", by_user=True)
 
-    def do_configure(self, auto_reconnect: bool, poll_minutes: float, stc_keep_off: bool = False):
+    ASM_POLL_SECONDS = 5.0
+
+    def _poll_asm(self):
+        """Safety net next to the headset's own notifications: NC/ambient changed by the phone app,
+        the touch panel or a firmware quirk shows up within a few seconds even if no notify arrives."""
+        try:
+            self.handle(self.link.asm_status())
+        except sc.LinkTimeout:
+            log.debug("ambient poll: no answer")
+
+    def do_configure(self, auto_reconnect: bool, poll_minutes: float, stc_keep_off: bool = False,
+                     live: bool = True):
+        self.live_poll = bool(live)
         self.auto_reconnect = auto_reconnect
         self.stc_keep_off = bool(stc_keep_off)
         self.poll_every = max(30.0, poll_minutes * 60)
@@ -1049,6 +1068,7 @@ class App:
             self.apply_worker_settings()
         if key == "live_updates":
             self.start_live()
+            self.apply_worker_settings()
         if key == "low_battery_level":
             self.low_notified = False
         save_settings(self.settings)
@@ -1091,7 +1111,7 @@ class App:
 
     def apply_worker_settings(self):
         self.worker.submit("configure", self.settings["auto_reconnect"], float(self.settings["poll_minutes"]),
-                           bool(self.settings["stc_keep_off"]))
+                           bool(self.settings["stc_keep_off"]), bool(self.settings["live_updates"]))
 
     # -- tray and window
     def start_tray(self):
@@ -1574,6 +1594,8 @@ class App:
             self.push_tray_state()
 
     def on_asm(self, mode, level, voice):
+        if self.level_job:      # the level slider is being dragged: a stale reading would yank it back
+            return
         self.suppress = True
         try:
             self.mode.set(mode if mode in dict(MODES) else "nc")

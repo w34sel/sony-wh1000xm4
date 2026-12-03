@@ -141,6 +141,8 @@ class AudioWatcher(_Watcher):
         while not self._halt.is_set():
             if shutil.which("pactl"):
                 started = time.monotonic()
+                if self.mode != "pactl":
+                    log.info("live updates: following volume and codec via pactl subscribe")
                 self.mode = "pactl"
                 try:
                     self._follow()
@@ -156,7 +158,7 @@ class AudioWatcher(_Watcher):
                 self._co.add({"volume", "codec"})
             else:
                 self.mode = "poll"
-                log.info("live volume: pactl not found, polling every %.0f s", self.POLL_SECONDS)
+                log.info("live updates: pactl not found, polling the volume every %.0f s", self.POLL_SECONDS)
                 while not self._halt.is_set() and not shutil.which("pactl"):
                     self._co.add({"volume"})
                     if self._sleep(self.POLL_SECONDS):
@@ -201,11 +203,13 @@ class BluezWatcher(_Watcher):
         retry = 3.0
         while not self._halt.is_set():
             try:
+                if self.mode != "dbus":
+                    log.info("live updates: following Bluetooth devices and battery via BlueZ D-Bus")
                 self.mode = "dbus"
                 self._follow_dbus()
             except ImportError:
                 self.mode = "poll"
-                log.info("live Bluetooth state: python package 'jeepney' missing, polling every %.0f s",
+                log.info("live updates: python package 'jeepney' missing, polling Bluetooth state every %.0f s",
                          self.POLL_SECONDS)
                 self._poll_forever()
                 break
