@@ -35,6 +35,7 @@ except ImportError:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sonyctl as sc  # noqa: E402
 import sonyctl_tray as traymod  # noqa: E402
+import sonyctl_live as livemod  # noqa: E402
 
 log = sc.log
 MODES = [("nc", "Noise canceling"), ("ambient", "Ambient sound"), ("off", "Off")]
@@ -57,6 +58,7 @@ DEFAULTS = {
     "full_notify": True,
     "connection_notify": False,
     "stc_keep_off": False,       # switch speak-to-chat off after connecting and whenever it gets switched on
+    "live_updates": True,        # follow volume, codec, Bluetooth devices and battery changes as they happen
     "poll_minutes": 5,
     "tray_hint_shown": False,
 }
@@ -323,6 +325,7 @@ class Worker(threading.Thread):
         self.link = None
         self.demo_codec = "LDAC"
         self.demo_vol = 65
+        self._last_vol = None
         self.demo_stc = False
         self.stc_keep_off = False
         self.stc_level = "maybe"      # yes / no / maybe, see sonyctl.stc_support()
@@ -591,13 +594,21 @@ class Worker(threading.Thread):
                 self.post("status", text="Audio is connected — press Connect for the Sony control link")
 
     # -- Output volume (PipeWire/PulseAudio) and speak-to-chat
-    def do_volume(self):
+    def do_volume(self, live: bool = False):
+        """Read the output volume. live=True: triggered by the audio watcher, only report real changes."""
         if self.demo:
             self.post("volume", pct=self.demo_vol, muted=False)
             return
         cur = sc.audio_volume(sc.auto_mac())
-        if cur is not None:
-            self.post("volume", pct=cur[0], muted=cur[1])
+        if cur is None or (live and cur == self._last_vol):
+            return
+        self._last_vol = cur
+        self.post("volume", pct=cur[0], muted=cur[1], live=live)
+
+    def do_battery(self):
+        """Refresh the headset battery (BlueZ announced a battery change, or the window got focus)."""
+        if self.link:
+            self.handle(self.link.battery())
 
     def do_set_volume(self, pct):
         if self.demo:
@@ -819,6 +830,7 @@ class App:
         self.vol_val.pack(side="right")
         self.vol = tk.IntVar(value=65)
         self._voljob = None
+        self._vol_touch = 0.0          # last time the user moved the slider (live updates keep off it)
         self.vol_scale = ttk.Scale(sound_card, from_=0, to=130, variable=self.vol,
                                    command=self.volume_moved, style="Card.Horizontal.TScale")
         self.vol_scale.pack(fill="x", pady=(8, 0))
@@ -948,6 +960,9 @@ class App:
         self.set_controls(False)
         self.set_window_icon()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.live: list = []
+        self._focus_refresh = 0.0
+        root.bind("<FocusIn>", self._focus_in)
         root.bind("<Control-q>", lambda _e: self.quit())
         root.bind("<Escape>", lambda _e: self.on_close())
         root.after(100, self.pump)
@@ -974,7 +989,8 @@ class App:
                 ("Connection & alerts", [("auto_reconnect", "Auto-reconnect"), ("low_battery_notify", "Low battery at"),
                                          ("full_notify", "Fully charged alert"),
                                          ("connection_notify", "Connect / disconnect alerts"),
-                                         ("stc_keep_off", "Keep speak-to-chat off")])]
+                                         ("stc_keep_off", "Keep speak-to-chat off"),
+                                         ("live_updates", "Live updates (volume, devices, battery)")])]
         for c, (heading, rows) in enumerate(cols):
             frame = ttk.Frame(tab, style="Bg.TFrame")
             frame.grid(row=0, column=c, sticky="nw", padx=(0, 24))
@@ -1031,10 +1047,47 @@ class App:
                 self.show_window()
         if key in ("auto_reconnect", "poll_minutes"):
             self.apply_worker_settings()
+        if key == "live_updates":
+            self.start_live()
         if key == "low_battery_level":
             self.low_notified = False
         save_settings(self.settings)
         self.refresh_tray_label()
+
+    # -- live updates: follow changes made outside the window (system volume, phone, gestures, ...)
+    def start_live(self):
+        self.stop_live()
+        if self.worker.demo or not self.settings["live_updates"]:
+            return
+        self.live = [livemod.AudioWatcher(self._live_audio), livemod.BluezWatcher(self._live_bluez)]
+        for w in self.live:
+            w.start()
+        log.debug("live updates on")
+
+    def stop_live(self):
+        for w in getattr(self, "live", []):
+            w.stop()
+        self.live = []
+
+    def _live_audio(self, tags):          # runs in the watcher thread: only queue worker commands here
+        if "volume" in tags:
+            self.worker.submit("volume", True)
+        if "codec" in tags:
+            self.worker.submit("codecs")
+
+    def _live_bluez(self, tags):          # same: no Tk calls
+        if "battery" in tags:
+            self.worker.submit("battery")
+        if tags & {"adapter", "device"} and not (self.worker.bt.scanning and tags == {"device"}):
+            self.worker.submit("bt", "state")      # a running scan refreshes the list itself when done
+
+    def _focus_in(self, event):
+        """Catch-all for anything the watchers can't see: refresh when the window gets focus."""
+        if event.widget is not self.root or self.worker.demo or time.monotonic() - self._focus_refresh < 3.0:
+            return
+        self._focus_refresh = time.monotonic()
+        for cmd in (("volume", True), ("codecs",), ("battery",), ("bt", "state")):
+            self.worker.submit(*cmd)
 
     def apply_worker_settings(self):
         self.worker.submit("configure", self.settings["auto_reconnect"], float(self.settings["poll_minutes"]),
@@ -1280,6 +1333,7 @@ class App:
         self.vol_val.configure(text=f"{pct}%")
         if self.suppress:
             return
+        self._vol_touch = time.monotonic()
         if self._voljob:
             self.root.after_cancel(self._voljob)
         self._voljob = self.root.after(350, lambda: self.worker.submit("set_volume", pct))
@@ -1317,6 +1371,7 @@ class App:
             log.warning("could not open %s; the full log is at that path", self.log_file)
 
     def quit(self):
+        self.stop_live()
         if self.tray:
             self.tray.stop()
         self.worker.submit("quit")
@@ -1392,7 +1447,9 @@ class App:
         self.connect_btn.state(["!disabled"])
         self.push_tray_state()
 
-    def on_volume(self, pct, muted):
+    def on_volume(self, pct, muted, live=False):
+        if live and time.monotonic() - self._vol_touch < 1.5:
+            return        # the user is dragging the slider: don't fight them with stale readings
         self.suppress = True
         self.vol.set(int(pct))
         self.vol_val.configure(text=f"{int(pct)}%" + (" · muted" if muted else ""))
@@ -1586,6 +1643,7 @@ def main():
     root = tk.Tk()
     app = App(root, worker, ui, handler, log_file, settings)
     app.apply_worker_settings()
+    app.start_live()
     app.start_tray()
     log.info("sonyctl GUI %s started%s; full log: %s", sc.VERSION, " in demo mode" if args.demo else "",
              log_file or "(disabled)")

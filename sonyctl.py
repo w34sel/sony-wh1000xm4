@@ -38,7 +38,7 @@ import sys
 import time
 from dataclasses import dataclass
 
-VERSION = "2.5.2"
+VERSION = "2.5.3"
 
 # Some Python builds lack the BlueZ headers, so socket.AF_BLUETOOTH is not
 # defined at all and every connect() dies with AttributeError. Raw bytes are
@@ -1947,6 +1947,22 @@ def cmd_selftest(args) -> int:
              "[DEL] Device 99:99:99:99:99:99 gone\n")
     check("scan parser keeps names, ignores RSSI noise",
           _parse_scan(_scan) == {"14:3F:A6:F8:B5:FE": "WH-1000XM4", "5C:AA:11:22:33:44": "Living Room TV"})
+    import sonyctl_live as _live
+    check("live: pactl events -> what to refresh",
+          _live.parse_pactl_event("Event 'change' on sink #53") == {"volume"}
+          and _live.parse_pactl_event("Event 'change' on card #7") == {"codec", "volume"}
+          and _live.parse_pactl_event("Event 'new' on sink-input #9") == set())
+    check("live: BlueZ signals reduced to adapter/device/battery",
+          _live.classify_bluez("PropertiesChanged", "/p", ("org.bluez.Device1", {"Connected": ("b", True)}, [])) == "device"
+          and _live.classify_bluez("PropertiesChanged", "/p", ("org.bluez.Device1", {"RSSI": ("n", -60)}, [])) is None
+          and _live.classify_bluez("PropertiesChanged", "/p", ("org.bluez.Battery1", {"Percentage": ("y", 80)}, [])) == "battery"
+          and _live.classify_bluez("PropertiesChanged", "/p", ("org.bluez.Adapter1", {"Powered": ("b", False)}, [])) == "adapter")
+    _seen: list = []
+    _co = _live.Coalescer(_seen.append, 0.05)
+    for _ in range(4):
+        _co.add({"volume"})
+    time.sleep(0.2)
+    check("live: bursts are coalesced into one refresh", len(_seen) == 1)
     check("MAC validation", check_mac("14-3f-a6-f8-b5-fe") == "14:3F:A6:F8:B5:FE"
           and all(_raises_linkerror(check_mac, bad) for bad in ("", "xyz", "14:3F:A6:F8:B5")))
     check("bluez error hints", str(_bt_fail("Failed to connect: org.bluez.Error.Failed br-connection-page-timeout", ""))

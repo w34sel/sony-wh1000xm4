@@ -14,6 +14,7 @@ the release build is a single binary with no dependencies.
 - **Noise canceling / Ambient sound / Off** — synced both ways: the NC button on the headphones updates the window.
 - **Bluetooth codec selection** (SBC / AAC / LDAC / LC3 / aptX) via PipeWire/PulseAudio — only codecs the detected model actually has are offered (see model table). Multipoint blocks LDAC.
 - **Tray icon** (StatusNotifierItem: KDE, XFCE, Cinnamon, LXQt, waybar; GNOME needs the AppIndicator extension). The menu shows a battery bar and the current mode, plus mode switching and connect/disconnect.
+- **Live updates:** the window follows what happens outside of it — system volume and mute, codec/profile switches, headphones connecting or disconnecting, adapter power, battery changes and the speak-to-chat gesture — without pressing Refresh (event-driven via `pactl subscribe` and BlueZ's D-Bus signals; switchable in Settings).
 - **CLI & diagnostics:** `doctor` walks every layer (rfkill → adapter → pairing → control channel → handshake) and prints PASS/WARN/FAIL; `listen`, `raw` and `decode` expose every byte for protocol work.
 - Works on any BlueZ system, including **SteamOS Desktop Mode**.
 
